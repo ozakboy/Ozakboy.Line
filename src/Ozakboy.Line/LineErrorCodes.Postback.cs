@@ -21,4 +21,12 @@ public static partial class LineErrorCodes
     /// (or <see cref="Postback.LinePostbackDataOptions.MaxDataLength"/>); it is refused locally and not stored.
     /// </summary>
     public const string PostbackDataTooLong = "line.validation.postback_data_too_long";
+
+    /// <summary>
+    /// postback 資料不是合法的 <c>key=value&amp;key=value</c> 格式:跳脫序列不完整、解碼後不是合法的 UTF-8、
+    /// 鍵為空或重複,或資料是暫存代碼卻用了同步的解析。
+    /// The postback data is not valid <c>key=value&amp;key=value</c>: an incomplete escape sequence, bytes that do not
+    /// decode as UTF-8, an empty or repeated key, or a staging token handed to the synchronous parser.
+    /// </summary>
+    public const string InvalidPostbackData = "line.validation.invalid_postback_data";
 }
