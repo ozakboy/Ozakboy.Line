@@ -7,6 +7,118 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-11
+
+Erasing a deleted member from the MCP outbox, and a fix for concurrent approvals. Existing error codes, categories,
+method signatures and MCP tool names are unchanged; every new member is additive.
+
+刪除會員時從 MCP 待發佇列抹除他,以及並發核准的修正。既有的錯誤代碼、分類、方法簽章與 MCP 工具名稱都沒有變;所有新成員都是新增的。
+
+### Added
+
+- **`Ozakboy.Line.Mcp` — `ILineMcpOutboxService.RedactRecipientAsync(userId)`.** For a host to call after it deletes a
+  member. Over **every** outbox item: a pending push to that user is cancelled (`Status = Canceled`, `DecidedAt` = now,
+  `Error` = `LineMcpOutboxRedaction.CanceledReason`); the user is removed from every multicast's `userIds`, and a pending
+  multicast left with nobody is cancelled the same way (one that still has others stays pending); items in any other
+  status are only masked and keep their status. In addition, every occurrence of the userId in an item's payload string
+  values, `Summary` and `Error` — LINE error messages and message text can carry it — is replaced with
+  `LineMcpOutboxRedaction.RedactedValue` (`"redacted"`). The payload is re-serialised through `JsonNode` and every other
+  field stays as it was; a payload that cannot be parsed as JSON (broken JSON, or duplicate property names) gets an
+  ordinal replacement on its raw string instead, so nothing is left in the file. The result is
+  `LineMcpOutboxRedactResult { CanceledCount, RedactedCount, RemovedFromMulticastCount, UnparsableCount }`, where
+  `RedactedCount` is the number of items with any field rewritten and `UnparsableCount` the number of those rewritten by
+  the raw-string fallback. It is idempotent (a second call answers all zeros and does not write), writes the file once,
+  never throws for an expected failure, and logs counts only, never the userId. **It does not reclaim stuck approvals**
+  (that happens only at the approval entry), so an unknown person always answers all zeros and writes nothing.
+  **Guarantee**: every approval, MCP-tool proposal write and direct send that had started before it returns has finished
+  and been erased, and after it returns no existing record is sent to the original recipient; approvals, proposals and
+  direct sends arriving meanwhile queue behind it. **New proposals and direct sends for a member already deleted must be
+  blocked by the host.** It is **not** an MCP tool. A blank `userId`, or one that is not `U` plus 32 lowercase hexadecimal
+  characters, is the new `line.mcp.outbox_invalid_recipient`; a service whose store does not support atomic operations (or
+  a custom service that does not override the new default interface member) answers the new
+  `line.mcp.outbox_redact_unsupported` — a `Validation` category that means the store's capability is unsupported, not
+  that the input was wrong.
+  **`Ozakboy.Line.Mcp` — `ILineMcpOutboxService.RedactRecipientAsync(userId)`。** 給宿主在刪除會員之後呼叫。對**每一筆**
+  待發項目:待審的單人推播若收件人是該人,取消(`Status = Canceled`、`DecidedAt` 為現在、`Error` 為
+  `LineMcpOutboxRedaction.CanceledReason`);所有群發的 `userIds` 都移除該人,待審的群發移除後變空同樣取消(仍有他人則維持
+  待審);其他狀態只遮蔽、狀態不動。此外,所有項目的內容 JSON 字串值、`Summary` 與 `Error` 裡出現的該 userId(LINE 的錯誤
+  訊息與訊息文字可能夾帶它)一律換成 `LineMcpOutboxRedaction.RedactedValue`(`"redacted"`)。內容以 `JsonNode` 重新序列化,
+  其他欄位維持原樣;無法解析為 JSON 的內容(壞掉的 JSON 或重複的屬性名稱)改以原始字串做序數替換,檔案不會殘留。回傳
+  `LineMcpOutboxRedactResult { CanceledCount, RedactedCount, RemovedFromMulticastCount, UnparsableCount }`,`RedactedCount`
+  是任何欄位被改寫的項目數,`UnparsableCount` 是其中走原始字串替換的項目數。它是冪等的(再呼叫一次回全 0 且不寫檔)、只寫一次檔、
+  預期內的失敗不擲例外、日誌只記筆數而不記 userId。**它不回收卡住的核准**(回收只在核准的入口做),所以查無此人永遠是全 0 且不寫檔。
+  **保證**:回傳之前已經開始的核准、MCP 工具的提案寫入與直送都已完成並被抹除,回傳之後不會再以原收件人送出既有的紀錄;期間
+  到達的核准、提案與直送排在它後面。**已刪除會員之後的新提案與新直送要由宿主自己阻擋。** 它**不是** MCP 工具。`userId` 空白、
+  或不是 `U` 加 32 個小寫十六進位字元,是新的 `line.mcp.outbox_invalid_recipient`;store 不支援原子操作(或自訂服務沒有覆寫新的
+  預設介面成員)時回新的 `line.mcp.outbox_redact_unsupported` —— 分類是 `Validation`,但意思是儲存體能力不支援,不是輸入有誤。
+
+- **`Ozakboy.Line.Mcp` — `ILineMcpOutboxAtomicStore`, `LineMcpOutboxRedactResult`, `LineMcpOutboxRedaction`.** The optional
+  `ILineMcpOutboxAtomicStore : ILineMcpOutboxStore` adds `UpdateManyAsync<TResult>(mutate, ct)`, which reads every item,
+  lets `mutate` change them and writes at most once, all inside one lock (nothing is written when `Changed` is false or
+  `mutate` throws). The built-in `InMemoryLineMcpOutboxStore` (now guarded by one lock instead of a
+  `ConcurrentDictionary`) and `JsonFileLineMcpOutboxStore` implement it. An implementation may rerun `mutate`, so it must
+  be free of side effects, must not return a `Task`, and the service never keeps an item reference beyond the delegate.
+  `LineMcpOutboxRedaction` holds `RedactedValue = "redacted"` and the bilingual `CanceledReason =
+  "收件人資料已刪除 / Recipient data erased"`; the new `LineMcpOutboxErrors.Interrupted = "送出中斷,結果不明 / Sending
+  interrupted, outcome unknown"` is the error written when a stuck approval is reclaimed. The constructors of `LineSendTools`
+  and `LineLiffTools` gain an optional trailing `ILineMcpOutboxService? service` parameter (the container fills it in) and the
+  proposal writes and direct sends of those two and `LineRichMenuTools` run under the service's shared lock.
+  **`Ozakboy.Line.Mcp` — `ILineMcpOutboxAtomicStore`、`LineMcpOutboxRedactResult`、`LineMcpOutboxRedaction`。** 選用的
+  `ILineMcpOutboxAtomicStore : ILineMcpOutboxStore` 多一個 `UpdateManyAsync<TResult>(mutate, ct)`:在同一把鎖內讀出全部項目、
+  交給 `mutate` 修改、最多寫一次(`Changed` 為 false 或 `mutate` 擲例外時不寫)。內建的 `InMemoryLineMcpOutboxStore`
+  (改用一把鎖保護,不再用 `ConcurrentDictionary`)與 `JsonFileLineMcpOutboxStore` 都實作它。實作者可能重跑 `mutate`,所以它
+  必須沒有副作用、不得回傳 `Task`,服務也不會在委派外保留項目的參考。`LineMcpOutboxRedaction` 放 `RedactedValue = "redacted"` 與
+  中英雙語的 `CanceledReason = "收件人資料已刪除 / Recipient data erased"`;新的 `LineMcpOutboxErrors.Interrupted =
+  "送出中斷,結果不明 / Sending interrupted, outcome unknown"` 是卡住的核准被回收時寫進的錯誤。`LineSendTools` 與 `LineLiffTools`
+  的建構函式多一個選用的最後參數 `ILineMcpOutboxService? service`(容器會自動填入),這兩個與 `LineRichMenuTools` 的提案寫入與直送
+  都在服務的共享鎖內進行。
+
+- **`Ozakboy.Line` — two error codes.** `line.mcp.outbox_invalid_recipient` (`McpOutboxInvalidRecipient`) and
+  `line.mcp.outbox_redact_unsupported` (`McpOutboxRedactUnsupported`).
+  **`Ozakboy.Line` — 兩個錯誤代碼。** `line.mcp.outbox_invalid_recipient`(`McpOutboxInvalidRecipient`)與
+  `line.mcp.outbox_redact_unsupported`(`McpOutboxRedactUnsupported`)。
+
+### Fixed
+
+- **`Ozakboy.Line.Mcp` — `ApproveAndSendAsync` could send twice and overwrite a concurrent decision.** It read the item,
+  checked it was pending, sent it, and wrote the whole item back, with no lock: two concurrent approvals both sent, and
+  the write-back could undo a concurrent cancel or edit. With a store that implements `ILineMcpOutboxAtomicStore` it now
+  first moves the item from `PendingReview` to `Approved` in one atomic operation (the loser gets
+  `line.mcp.outbox_invalid_status`), sends, and then conditionally moves `Approved` to `Sent` or `Failed`, **changing only
+  `Status`, `SentAt` and `Error`**. `CancelAsync` and `RejectAsync` use the same conditional transition, so against an
+  approval exactly one wins. An item left at `Approved` by a process that died mid-send, and not in flight in this process,
+  is marked `Failed` with the error `LineMcpOutboxErrors.Interrupted` once its `DecidedAt` (or `CreatedAt` when there is
+  none) is more than 10 minutes old, checked at the approval entry only — **never returned to review**, because that could
+  send it twice. `SentAt` is read after the send finishes, and when the item is gone or no longer `Approved` at the end a
+  warning is logged (the not-found error then says "sent but could not be recorded"). A store without the atomic
+  interface logs one warning when the service is built.
+  **`Ozakboy.Line.Mcp` — `ApproveAndSendAsync` 可能重複送出、也可能蓋掉並發的決定。** 原本是讀出、檢查待審、送出、整筆寫回,
+  沒有任何鎖:兩次並發核准都會送出,寫回也可能抹掉並發的取消或編輯。store 實作 `ILineMcpOutboxAtomicStore` 時,現在先在一次
+  原子操作裡把項目由 `PendingReview` 轉成 `Approved`(輸的一方得到 `line.mcp.outbox_invalid_status`)、送出,再條件更新
+  `Approved` 為 `Sent` 或 `Failed`,**只改 `Status`、`SentAt` 與 `Error`**。`CancelAsync` 與 `RejectAsync` 用同一種條件轉移,
+  與核准並發時恰有一邊勝出。行程在送出途中死掉而停在 `Approved`、且不在本行程進行中的項目,`DecidedAt`(沒有就用 `CreatedAt`)
+  超過 10 分鐘後(只在核准的入口檢查)標為 `Failed`、`Error` 為 `LineMcpOutboxErrors.Interrupted` —— **絕不回到待審**,那會重送。
+  `SentAt` 改在送出完成後才取;收尾時項目已不見或狀態不再是 `Approved`,會記一行警告(找不到的錯誤訊息註明「已送出但無法記錄」)。
+  store 沒實作原子介面時,建構服務會記一次警告。
+
+### Notes
+
+- **Single instance only.** The service's read-write lock (approvals share it, an erasure takes it exclusively; lock order
+  is always the service lock first, the store's lock second) protects one service instance. With several processes
+  sharing one store, the host must keep approvals and erasures from overlapping.
+  **只支援單一實例。** 服務的讀寫鎖(核准共享、抹除獨佔;鎖定順序固定為服務鎖在先、store 鎖在後)只保護一個服務實例。
+  多個行程共用同一份儲存時,宿主要自己避免核准與抹除重疊。
+- **A custom `ILineMcpOutboxStore` must implement `ILineMcpOutboxAtomicStore` to get the guarantees.** Without it, approve,
+  reject and cancel keep the 0.6.0 behaviour (no concurrency guarantee) and `RedactRecipientAsync` answers
+  `line.mcp.outbox_redact_unsupported`. Nothing breaks.
+  **自訂的 `ILineMcpOutboxStore` 要實作 `ILineMcpOutboxAtomicStore` 才有這些保證。** 沒實作時,核准、退回、取消維持 0.6.0 的
+  行為(沒有並發保證),`RedactRecipientAsync` 回 `line.mcp.outbox_redact_unsupported`。不會壞掉。
+- The two new error codes, the literals `"redacted"`, `"收件人資料已刪除 / Recipient data erased"` and `"送出中斷,結果不明 /
+  Sending interrupted, outcome unknown"` are contracts and will not change. A userId in a backup of the outbox file taken
+  before the erasure is not erased.
+  兩個新錯誤代碼、字面值 `"redacted"`、`"收件人資料已刪除 / Recipient data erased"` 與 `"送出中斷,結果不明 / Sending
+  interrupted, outcome unknown"` 都是契約,不會改。抹除之前備份的待發佇列檔裡的 userId 不會被抹掉。
+
 ## [0.6.0] - 2026-12-11
 
 LIFF and push-budget helpers for sites that sign members in through LIFF and send them a few pushes a month: a LIFF
@@ -880,7 +992,8 @@ and webhook endpoint on top.
   自己實作等於維護一份會隨協定改版而落後的實作 —— 落後的症狀是連接器連得上但工具清單是空的。
   核心與整合兩個套件不受影響。
 
-[Unreleased]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.3.0...v0.4.0

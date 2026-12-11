@@ -974,6 +974,33 @@ The rule and template tools **skip the review queue**, because they send nothing
 
 The four 0.3.0 reading tools (`line_get_webhook_info`, `line_test_webhook`, `line_get_delivery_stats`, `line_get_message_event_insight`) change nothing and do not count against the daily cap. `line_get_delivery_stats` takes one `yyyy-MM-dd` date and answers for reply, push, multicast and broadcast at once; a channel whose figures are not ready is reported as `unready` with a null count, not zero. The LIFF tools need `ILineLiffClient`, so they answer `line.not_configured` where the host has not called `AddLineLiff`. **Creating and deleting a LIFF app go through the review queue**, like `line_replace_rich_menu`: in `Review` mode they only queue the plan (outbox kinds `LiffCreate` and `LiffDelete`), a person approves it, and only then does `ILineMcpOutboxService.ApproveAndSendAsync` call `ILineLiffClient` — deleting an app breaks every link that points at it, which an AI must not decide alone. `Direct` mode executes first and records afterwards, an execution writes a log line, and approving one where `AddLineLiff` was never called marks the item `Failed` as `line.not_configured`. `line_list_liff_apps` stays a direct, read-only query. The three sending tools take an optional `customAggregationUnit`, checked when proposed and stored with the outbox item, so the unit is applied at approval time.
 
+### Erasing a deleted member from the outbox
+
+Outbox items carry LINE user IDs (a push's `to`, a multicast's `userIds`) and LINE's error messages can repeat them. When the host deletes a member, call this once, after the deletion has committed:
+
+```csharp
+var erased = await outbox.RedactRecipientAsync(lineUserId, cancellationToken);   // ILineMcpOutboxService
+if (erased.IsFailure)
+{
+    // Not thrown. Log the code and retry later — it is safe to repeat.
+    logger.LogWarning("Outbox erasure failed: {Code}", erased.Error!.Code);
+    return;
+}
+
+var counts = erased.GetValueOrThrow();   // LineMcpOutboxRedactResult
+// counts.CanceledCount             pending items cancelled because of this member
+// counts.RedactedCount             items with any field rewritten (cancelled and trimmed ones included)
+// counts.RemovedFromMulticastCount multicasts the member was removed from
+// counts.UnparsableCount           of the rewritten items, those whose payload could not be parsed as JSON
+//                                  and was erased by a raw-string replacement instead (look at them yourself)
+```
+
+The `userId` must be `U` plus 32 lowercase hexadecimal characters; anything else (including a blank one) is `line.mcp.outbox_invalid_recipient`, so a mistyped ID can never turn into a substring match over the whole outbox.
+
+Over every item: a **pending** push to that user, or a pending multicast left with nobody, becomes `Canceled` with `Error` = `LineMcpOutboxRedaction.CanceledReason` (`"收件人資料已刪除 / Recipient data erased"`); a pending multicast that still has other recipients stays pending with just that user taken out; items in **any other status** keep their status and are only masked. Everywhere the user ID appears — payload string values, `Summary`, `Error` — it is replaced with `LineMcpOutboxRedaction.RedactedValue` (`"redacted"`); a payload that is not parseable JSON (broken JSON, duplicate property names) gets an ordinal replacement on its raw text, so nothing is left in the file. A user who appears nowhere answers all zeros and writes nothing, so a second call is a harmless no-op — the erasure does not reclaim stuck approvals, so even with some lying around the answer stays all zeros. It is **not an MCP tool**.
+
+**What it guarantees:** every approval, MCP-tool proposal write and direct send that had **started before it returns** has finished and been erased, and after it returns no existing record is sent to that user. Approvals, proposals and direct sends that arrive meanwhile queue behind it. **What it does not:** a new proposal or direct send for a member who is already deleted creates a new record with that ID — the host must block those itself. This needs a store that implements `ILineMcpOutboxAtomicStore` — the built-in in-memory and JSON-file stores do; a custom `ILineMcpOutboxStore` gets `line.mcp.outbox_redact_unsupported` (a `Validation` category that means the store's capability is missing, not that the input was wrong) until it does. The same interface also gives approve, reject and cancel their concurrency guarantees (two concurrent approvals send once; a cancel and an approval cannot both win). Limits: the lock protects **one service instance**, and a backup of the outbox file taken before the erasure still holds the old user ID. An approval left at `Approved` by a crashed process is marked `Failed` (`LineMcpOutboxErrors.Interrupted`, `"送出中斷,結果不明 / Sending interrupted, outcome unknown"`) at the next approval once it is more than 10 minutes old.
+
 ---
 
 ## Things about LINE worth knowing before you start
@@ -1139,8 +1166,10 @@ Registered with `AddLineLiff(options)` or `AddLineLiff(configuration)`, using th
 | `UseLineMcpKeyGate(prefix?)` | The key gate. **Must come before `UseRouting`.** |
 | `UseLineMcpWellKnownNotFound()` | A clean 404 for everything under `/.well-known/`. |
 | `MapLineMcp(prefix?)` | The MCP endpoint, on the same prefix the gate uses. |
-| `ILineMcpOutboxService` | `ApproveAndSendAsync` · `RejectAsync` · `CancelAsync`. **For the host only; never a tool.** |
+| `ILineMcpOutboxService` | `ApproveAndSendAsync` · `RejectAsync` · `CancelAsync` · `RedactRecipientAsync(userId)` → `LineMcpOutboxRedactResult`. **For the host only; never a tool.** |
 | `ILineMcpOutboxStore` | The outbox store, with in-memory and JSON-file implementations. |
+| `ILineMcpOutboxAtomicStore` | Optional: `UpdateManyAsync` reads, changes and writes every item inside one lock. Needed for concurrency guarantees and erasure; both built-in stores implement it. |
+| `LineMcpOutboxRedaction` · `LineMcpOutboxErrors` | The literals `RedactedValue` (`"redacted"`), `CanceledReason` (`"收件人資料已刪除 / Recipient data erased"`) and `Interrupted` (`"送出中斷,結果不明 / Sending interrupted, outcome unknown"`). |
 
 Outbox statuses: `PendingReview` → `Approved` / `Sent` / `Failed` / `Rejected` / `Canceled`. They only move forward, and something already sent never returns to review — an item that could go back to review is one that could be approved twice.
 
@@ -1162,7 +1191,7 @@ Outbox statuses: `PendingReview` → `Approved` / `Sent` / `Failed` / `Rejected`
 
 ### Error codes
 
-`line.not_configured` · `line.validation.too_many_recipients` · `line.validation.too_many_messages` · `line.validation.invalid_json` · `line.validation.too_many_quick_reply_items` · `line.validation.invalid_template` · `line.validation.invalid_imagemap` · `line.validation.invalid_loading_seconds` · `line.validation.invalid_page_size` · `line.validation.too_many_audience_members` · `line.validation.missing_template_variables` · `line.validation.invalid_auto_reply_rule` · `line.validation.invalid_message` · `line.validation.invalid_action` · `line.validation.invalid_webhook_endpoint` · `line.validation.invalid_liff_app` · `line.validation.invalid_date_range` · `line.validation.invalid_aggregation_unit` · `line.validation.invalid_rich_menu_batch` · `line.validation.no_recipients` · `line.validation.invalid_flex` · `line.mcp.outbox_not_found` · `line.mcp.outbox_invalid_status` · `line.mcp.image_fetch_failed` · `line.api.error` · `line.api.invalid_response` · `line.id_token.invalid_format` · `line.id_token.unsupported_algorithm` · `line.id_token.invalid_signature` · `line.id_token.invalid_issuer` · `line.id_token.invalid_audience` · `line.id_token.expired` · `line.id_token.nonce_mismatch` · `line.webhook.invalid_signature` · `line.webhook.invalid_payload` · `line.webhook.no_reply_token` · `line.webhook.reply_token_used` · `line.webhook.not_postback` · `line.postback.expired` · `line.validation.postback_data_too_long` · `line.validation.invalid_liff_url` · `line.validation.share_target_picker` · `line.validation.invalid_postback_data` · `line.validation.invalid_push_quota_request` · `line.quota.ledger_unavailable` · `line.quota.reservation_not_found`
+`line.not_configured` · `line.validation.too_many_recipients` · `line.validation.too_many_messages` · `line.validation.invalid_json` · `line.validation.too_many_quick_reply_items` · `line.validation.invalid_template` · `line.validation.invalid_imagemap` · `line.validation.invalid_loading_seconds` · `line.validation.invalid_page_size` · `line.validation.too_many_audience_members` · `line.validation.missing_template_variables` · `line.validation.invalid_auto_reply_rule` · `line.validation.invalid_message` · `line.validation.invalid_action` · `line.validation.invalid_webhook_endpoint` · `line.validation.invalid_liff_app` · `line.validation.invalid_date_range` · `line.validation.invalid_aggregation_unit` · `line.validation.invalid_rich_menu_batch` · `line.validation.no_recipients` · `line.validation.invalid_flex` · `line.mcp.outbox_not_found` · `line.mcp.outbox_invalid_status` · `line.mcp.outbox_invalid_recipient` · `line.mcp.outbox_redact_unsupported` · `line.mcp.image_fetch_failed` · `line.api.error` · `line.api.invalid_response` · `line.id_token.invalid_format` · `line.id_token.unsupported_algorithm` · `line.id_token.invalid_signature` · `line.id_token.invalid_issuer` · `line.id_token.invalid_audience` · `line.id_token.expired` · `line.id_token.nonce_mismatch` · `line.webhook.invalid_signature` · `line.webhook.invalid_payload` · `line.webhook.no_reply_token` · `line.webhook.reply_token_used` · `line.webhook.not_postback` · `line.postback.expired` · `line.validation.postback_data_too_long` · `line.validation.invalid_liff_url` · `line.validation.share_target_picker` · `line.validation.invalid_postback_data` · `line.validation.invalid_push_quota_request` · `line.quota.ledger_unavailable` · `line.quota.reservation_not_found`
 
 These are a public contract and do not change once published.
 
