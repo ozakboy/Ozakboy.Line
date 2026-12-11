@@ -11,7 +11,7 @@
 
     <PackageProjectUrl>https://github.com/ozakboy/Ozakboy.Line</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ozakboy/Ozakboy.Line</RepositoryUrl>
-    <PackageReleaseNotes>0.5.0: a Flex self-check tool. New: line_validate_flex, read-only, takes a Flex layout JSON (a bubble, a carousel or a whole flex message) and an optional altText and answers whether it parses into the typed model, which nodes were kept verbatim as Raw and so are not validated, the local validation result (line.validation.invalid_flex with the layout path) and the JSON size against its limit, so an outside AI can check a layout before queueing it; it sends nothing and counts against no daily cap. Existing tool names, the review queue and the key gate are unchanged. See https://github.com/ozakboy/Ozakboy.Line/blob/main/CHANGELOG.md</PackageReleaseNotes>
+    <PackageReleaseNotes>0.6.0: version alignment only; the LIFF helpers, postback data type and push quota guard live in Ozakboy.Line, and the LIFF sign-in endpoint in Ozakboy.Line.AspNetCore. The MCP tools (names and behaviour), the review queue and the key gate are unchanged. See https://github.com/ozakboy/Ozakboy.Line/blob/main/CHANGELOG.md</PackageReleaseNotes>
 
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
 

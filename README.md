@@ -13,7 +13,7 @@ dotnet add package Ozakboy.Line.Mcp
 | Package | What it is for |
 | --- | --- |
 | `Ozakboy.Line` | The core: LINE Login, the Messaging API, webhook verification and parsing, plus message templates and keyword auto reply. |
-| `Ozakboy.Line.AspNetCore` | The integration: the `AddLineLogin()` authentication scheme and the `MapLineWebhook()` endpoint. |
+| `Ozakboy.Line.AspNetCore` | The integration: the `AddLineLogin()` authentication scheme, the `MapLineWebhook()` endpoint and the `MapLineLiffLogin()` LIFF sign-in endpoint. |
 | `Ozakboy.Line.Mcp` | Optional: the above as MCP tools, so an outside AI can operate the account — by default it can propose, not send. |
 
 Requires .NET 10. The core and integration packages depend only on Microsoft packages and `Ozakboy.*`; the MCP package also takes the first-party `ModelContextProtocol.AspNetCore` (see Compatibility).
@@ -538,6 +538,210 @@ await liff.DeleteAsync(liffId);
 
 ---
 
+## LIFF login
+
+`MapLineLiffLogin` (in `Ozakboy.Line.AspNetCore`) is a ready-made endpoint for "sign in with LIFF". The page inside LIFF sends the id token to your server; the server checks it with LINE and signs the member in to one of **your** authentication schemes. It needs the core `AddLineLogin(...)` registration, which provides `ILineLoginClient`.
+
+```csharp
+builder.Services.AddLineLogin(o =>
+{
+    o.ChannelId = builder.Configuration["Line:Login:ChannelId"]!;
+    o.ChannelSecret = builder.Configuration["Line:Login:ChannelSecret"]!;
+});
+
+app.MapLineLiffLogin("/liff/login", o =>
+{
+    o.SignInScheme = "Member";                          // required: any scheme that can SignIn, such as a cookie
+    o.AllowedOrigins.Add("https://example.com");        // empty = only the request's own origin
+    o.OnTokenValidated = async ctx =>                   // required: map LINE's user to your own member
+    {
+        var members = ctx.HttpContext.RequestServices.GetRequiredService<IMemberService>();   // your code
+        var member = await members.UpsertByLineUserIdAsync(ctx.UserId, ctx.Name, ctx.RequestAborted);
+        var identity = new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, member.Id.ToString())], "Member");
+        return LineLiffLoginResult.Success(new ClaimsPrincipal(identity), returnUrl: "/account");
+        // or LineLiffLoginResult.Fail() to refuse: the answer is 401 login_rejected
+    };
+}).RequireRateLimiting("liff-login");                   // the endpoint does not limit requests itself
+```
+
+The front end POSTs JSON from inside LIFF:
+
+```js
+const res = await fetch('/liff/login', {
+  method: 'POST',
+  credentials: 'same-origin',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ idToken: liff.getIDToken(), accessToken: liff.getAccessToken() }),   // accessToken is optional
+});
+const body = await res.json();   // 200: { userId, name, isFriend, returnUrl? }   otherwise: { error }
+```
+
+| Answer | `error` | Meaning |
+| --- | --- | --- |
+| 200 | — | Signed in. The body is `{ userId, name, isFriend, returnUrl? }`; `isFriend` is `null` when it was not asked or could not be read. |
+| 400 | `invalid_request` | Not JSON, no `idToken`, a wrong content type, or a body over `MaxRequestBodyBytes` (16 KB). |
+| 401 | `invalid_token` | LINE judged a token invalid, or `aud`, `client_id`, `exp`, `sub` or `iss` did not match, or the access token belongs to another user than the id token. |
+| 401 | `login_rejected` | Your `OnTokenValidated` returned `Fail()` or a principal with no authenticated identity. |
+| 403 | `origin_not_allowed` | The `Origin` (or, without one, the `Referer`) is not allowed. Checked before the body is read. |
+| 503 | `line_unavailable` | LINE could not be reached (network, timeout, 5xx, 429) or LINE Login is not configured. Nothing is wrong with the token; retry later. |
+
+Every answer, errors included, carries `Cache-Control: no-store`. An error body is only `{ "error": "<code>" }`; it never repeats what LINE said.
+
+- **What is checked.** LINE verifies the id token; the endpoint then checks `aud` against the Login channel ID, `exp`, a non-blank `sub` and `iss` = `https://access.line.me` itself. With an access token it also checks `client_id`, reads the profile to confirm that the user ID equals `sub`, and only then reads the friendship status — so `isFriend` is never somebody else's. A failed friendship read does not block the sign-in (`isFriend` stays `null`); `QueryFriendship = false` turns the read off.
+- **The Origin check is CSRF protection, not access control.** A non-browser client can send any header. The real gate is the id token, so add `RequireRateLimiting` as above. Behind a reverse proxy, `Request.Scheme` and `Request.Host` may be the internal values: configure `ForwardedHeaders`, or list the public origin in `AllowedOrigins` (a non-empty list admits **only** what it names). Unicode domains are compared through `IdnHost`, so they match the punycode the browser sends.
+- **Do not link accounts in `OnTokenValidated`.** The endpoint asks for no existing sign-in, and a success overwrites whatever identity is already signed in to that scheme. Linking LINE to an existing account belongs on a separate endpoint that requires the user to be signed in. The id token is a bearer credential: keep it out of logs, URLs and third-party requests (the context given to `OnTokenValidated` deliberately holds none of the raw tokens).
+- **`returnUrl`** accepts only a same-site relative path: it starts with `/`, not `//` or `/\`, with no backslash, control character or whitespace; anything else throws `ArgumentException` from `Success(...)`, because it is a bug in your code and not a bad request. Front ends often navigate straight to it, so an absolute URL would be an open redirect.
+- `MapLineLiffLogin` reads its settings **while mapping** and throws `InvalidOperationException` then if `ILineLoginClient` is not registered, `SignInScheme` or `OnTokenValidated` is missing, or an `AllowedOrigins` entry is not an origin. The delegate's own exceptions are not swallowed.
+
+---
+
+## LIFF links and sharing
+
+`LineLiffUrl.Build` builds the `https://liff.line.me/{liffId}/{path}?{query}` address for a message button. Pass unencoded text; every path segment and query value is encoded for you.
+
+```csharp
+var url = LineLiffUrl.Build(
+    "1234567890-AbCdEfGh",
+    path: "/booking/confirm",
+    query: [new KeyValuePair<string, string?>("date", "2026-12-24")]);
+// url.GetValueOrThrow() == "https://liff.line.me/1234567890-AbCdEfGh/booking/confirm?date=2026-12-24"
+
+var button = new UriAction(url.GetValueOrThrow()) { Label = "Book now" };
+```
+
+The LIFF ID must be digits, a hyphen, then alphanumerics (at most 64 characters). A fragment (`#`), a `?` or backslash in the path, an empty or dot segment, an empty query key, a key starting with `liff.` (LIFF's own), and a result over the 1000-character action limit fail as `line.validation.invalid_liff_url`.
+
+`LineShareTargetPicker` checks the messages you will hand to `liff.shareTargetPicker` **before** the page loads, so the user does not press Share only to see a LIFF error.
+
+```csharp
+var json = LineShareTargetPicker.Serialize([new TextMessage("Join me at the Christmas market!")]);
+if (json.IsFailure) { /* line.validation.share_target_picker, or the message's own failure */ }
+```
+
+```html
+<div id="share" data-messages="@json.GetValueOrThrow()"></div>
+<script>
+  document.querySelector('#share').addEventListener('click', async (e) => {
+    const messages = JSON.parse(e.currentTarget.dataset.messages);
+    await liff.shareTargetPicker(messages);
+  });
+</script>
+```
+
+The picker sends in the user's name, and a shared message has no webhook behind it, so the rules differ from a push: 1 to 5 messages; only text, image, video, audio, location, template and Flex; no quick reply; no `emojis` or `quoteToken` on a text message; and inside a template or Flex layout **only URI actions**. `RawAction`, `RawFlexContainer`, `RawFlexComponent` and verbatim-JSON Flex cannot be inspected, so they fail. `Validate(messages)` only checks; `Serialize(messages)` checks and returns the JSON array, escaped so it can sit in an HTML attribute or script block.
+
+---
+
+## Structured postback data
+
+`LinePostbackData` reads and writes the `key=value&key=value` form of postback `data` so you do not hand-build strings or hand-split them.
+
+```csharp
+var data = LinePostbackData.Empty.With("action", "confirm").With("orderId", "A100");
+var action = await data.ToActionAsync(postbackStore, "Confirm", displayText: "Confirm");   // over 300 characters is staged
+// without a store: data.ToAction("Confirm") fails as line.validation.postback_data_too_long when too long
+```
+
+```csharp
+// in a webhook handler:
+var raw = await context.ResolvePostbackDataAsync(ct);
+if (raw.IsFailure) return;
+var parsed = LinePostbackData.Parse(raw.GetValueOrThrow());   // or ParseAsync(data, store) for a raw staged token
+if (parsed.IsSuccess && parsed.GetValueOrThrow().TryGetValue("orderId", out var orderId))
+{
+    // look orderId up in YOUR data and check it belongs to webhookEvent.Source.UserId
+}
+```
+
+Keys and values are each encoded with `Uri.EscapeDataString`; a `+` is a literal plus when reading, not a space. The type is immutable and keeps insertion order: `With` returns a new instance and throws `ArgumentException` for a blank or repeated key (that is a coding error). `Parse` never throws: an incomplete `%` escape, bytes that are not UTF-8, a repeated or blank key, or a staging token given to the synchronous `Parse` is `line.validation.invalid_postback_data`. Empty segments are skipped and a segment without `=` has an empty value.
+
+**Postback data is not signed.** The user — or anyone who can post to your webhook — can change it to anything, so never decide who may do what from it alone. Take `Source.UserId` from the event and look the answer up in your own records.
+
+---
+
+## Push quota guard
+
+A Messaging channel has a monthly message quota, and a small site can burn it on one careless send. `ILinePushQuotaGuard` makes each send **reserve** quota first, **commit** the outcome after, and refuse what would eat into the reserve you want to keep for more important messages.
+
+```csharp
+builder.Services.AddLineMessaging(o => { /* the guard reads the quota through this client */ });
+
+// Register your own ledger first if you have one (see "Keeping the ledger in EF Core" below):
+// builder.Services.AddSingleton<ILinePushLedgerStore, EfLinePushLedgerStore>();
+builder.Services.AddSingleton<ILinePushRecipientPolicy, MemberPushPolicy>();   // optional per-person cap
+builder.Services.AddLinePushQuotaGuard(o =>
+{
+    o.MonthlyBudget = 200;                         // optional: a local total when LINE answers "unlimited" or fails
+    o.UseJsonFile("data/line-push-ledger.json");   // omit for the in-memory ledger
+    o.AutoPurgeKeepMonths = 2;                     // optional: keep this month and the last; off by default
+});
+```
+
+```csharp
+// An optional per-person monthly cap, e.g. by membership level (4 / 8 / 15 here, 8 by default).
+public sealed class MemberPushPolicy(IDbContextFactory<AppDbContext> dbFactory) : ILinePushRecipientPolicy
+{
+    public async ValueTask<int?> GetMonthlyCapAsync(string recipientKey, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var level = await db.Members.Where(m => m.LineUserId == recipientKey)
+            .Select(m => (int?)m.Level).FirstOrDefaultAsync(cancellationToken);
+        return level switch { 1 => 4, 3 => 15, _ => 8 };   // null would mean "no cap"
+    }
+}
+```
+
+Send through the wrappers, which reserve, send and commit for you:
+
+```csharp
+var result = await guard.PushWithQuotaAsync(
+    messaging, userId, [new TextMessage("Your booking is tomorrow.")],
+    category: "reminder", tier: 2, cancellationToken: ct);
+
+if (result.IsFailure) { /* an invalid request, a ledger fault, or the send itself failed (original error kept) */ }
+else if (!result.GetValueOrThrow().Sent)
+{
+    var why = result.GetValueOrThrow().Decision.DenialReason;   // recipient_cap | tier_reserve | quota_exhausted | quota_unknown
+}
+// MulticastWithQuotaAsync(messaging, userIds, messages, category, tier, …) sends only to Decision.AllowedRecipients
+```
+
+Or drive it by hand, for a send the wrappers do not cover (a broadcast, say, whose cost is the friend count you supply):
+
+```csharp
+var reserved = await guard.TryReserveAsync(LinePushReservationRequest.ForBroadcast(friendCount, "newsletter", tier: 3), ct);
+if (reserved.IsFailure || !reserved.GetValueOrThrow().IsAllowed) return;      // refusal = success with IsAllowed false
+var reservation = reserved.GetValueOrThrow().Reservation!;
+
+var sent = await messaging.BroadcastAsync(messages);
+await guard.CommitAsync(reservation, succeeded: sent.IsSuccess, CancellationToken.None);   // always commit after sending
+// multicast partly delivered? guard.CommitAsync(reservation, sentRecipientKeys, ct) marks only those as sent
+```
+
+- **Tiers.** 1 is the most important, 3 the least. Tier 1 is refused only when the remaining quota cannot cover the cost. Tiers 2 and 3 must leave a share of the monthly total **after** this send: 30% (`Tier2MinRemainingRatio`) and 60% (`Tier3MinRemainingRatio`) by default, so one big tier 3 bulk send is refused instead of being let through to eat the reserve. The remainder already excludes reservations in flight.
+- **Per-person cap.** `ILinePushRecipientPolicy` is asked once per recipient (up to 500 for a multicast), outside the guard's lock, for tiers 2 and 3 only; tier 1 is exempt. Cache the answers yourself. Sent and reserved messages both count against the cap. A multicast is allowed for the recipients still under it and lists the rest in `RejectedRecipients`.
+- **Where the total comes from.** LINE's own quota and consumption, cached for ten minutes (`CacheDuration`); after a failed lookup the guard waits a minute before asking again. When LINE answers `none` (unlimited) or fails and `MonthlyBudget` is set, the local budget is used with the ledger as the usage (the budget governs when the lookup fails, so set it no larger than LINE's actual monthly quota). Without a budget, a failure falls back to the last good snapshot for up to an hour (`SnapshotMaxAge`), and past that the quota is unknown and **only tier 1 is let through**. `GetStatusAsync()` reports the figures and their `Source` (`line`, `line_snapshot`, `local_budget`, `unlimited`, `unknown`).
+- **The month is Japan time.** LINE rolls its quota over at UTC+9, so the ledger's `MonthKey` (`yyyy-MM`) does too. Use `LinePushQuotaMonths.GetMonthKey(instant)` when you query the ledger yourself.
+- **A reservation that is never committed is released after `ReservationTimeout`** (ten minutes), passively: the next `TryReserveAsync` or `GetStatusAsync` releases it, there is no timer. The wrappers commit for you, and treat an **unknown outcome as sent** (network failure, timeout, 408, 429, 5xx, an unreadable answer, or an exception while sending): the guard exists to stop overselling, so it would sooner over-count than let a message that did go out slip past the books. Only a definite refusal by LINE (HTTP 4xx other than 408 and 429) or a local failure before anything was sent releases the reservation. A failed commit after a successful send is carried in `LineGuardedSendResult.CommitError`; the message is reported as sent.
+- **One process.** The guard's lock protects concurrency inside a single process. Several instances sharing one ledger need protection of your own. The in-memory ledger is lost on restart; the JSON-file ledger rewrites the whole file on every write and suits a few thousand records a month at most.
+
+### Keeping the ledger in EF Core
+
+Implement `ILinePushLedgerStore` against your own database; the interface is shaped to be easy in LINQ. The guard does its read-work out-write inside its own lock, so a method only has to be thread-safe by itself — there is no check-then-add to make atomic.
+
+- **Register it as a singleton**, and take `IDbContextFactory<TContext>` (or `IServiceScopeFactory`), not a scoped `DbContext`: the singleton guard holds the store for good. Register your store **before** `AddLinePushQuotaGuard`; the guard uses `TryAdd`.
+- `AddAsync` inserts the records. `UpdateStatusAsync(ids, status, updatedAt)` sets the status and time of the listed records and returns the count — it must **not** filter by the previous status; the guard decides. The status moves `reserved` → `sent`, `reserved` → `released`, and `released` → `sent` (a message that went out after its reservation timed out); a `sent` record is never moved back.
+- `ListMonthAsync(monthKey)` lists every record of the month. `GetRecipientUsageAsync(keys, monthKey, includeReserved)` returns the summed `Cost` per key — sent, plus reserved when asked — with an entry (0) for every key passed in.
+- `ReleaseExpiredAsync(createdBefore, updatedAt)` sets `reserved` records with `CreatedAt <= createdBefore` to `released`, across **all** months, and returns the count. `PurgeBeforeAsync(monthKey)` deletes records whose `MonthKey` is below the given one (it is only called when `AutoPurgeKeepMonths` is set).
+- Return a failed `Result` with `LineErrorCodes.QuotaLedgerUnavailable` when the database cannot be read or written. The guard then lets nothing through and never treats the fault as an empty ledger.
+- Broadcast and narrowcast records have a `null` `RecipientKey` and count toward nobody's cap. A reservation that crosses a month boundary stays in the month it was **reserved** in.
+- Suggested table: `Id` (key), `RecipientKey` (nullable), `Category`, `Tier`, `Cost`, `MonthKey` (`char(7)`), `Status`, `CreatedAt`, `UpdatedAt`; indexes on `(MonthKey, RecipientKey, Status)` and `(MonthKey, Status)`. Store only these — never the message content.
+- SQLite's EF Core provider cannot translate `DateTimeOffset` comparisons such as `CreatedAt <= createdBefore`; store UTC ticks or a `DateTime` column, or compare in memory.
+- If you total usage straight from the table, skip `reserved` records older than `now - ReservationTimeout`: the release is passive.
+
+---
+
 ## Multiple channels
 
 One site, several official accounts. Register each channel under a name; the unnamed registration is the **default channel**, whose name is the empty string.
@@ -843,6 +1047,41 @@ The `*RawJsonAsync` overloads accept either a single message object or an array 
 
 Registered with `AddLineLiff(options)` or `AddLineLiff(configuration)`, using the Login channel's token on its own named `HttpClient`.
 
+### LIFF login, links and sharing
+
+| Member | What it does |
+| --- | --- |
+| `app.MapLineLiffLogin(pattern, o => …)` | The POST-only LIFF sign-in endpoint (`Ozakboy.Line.AspNetCore`); returns the builder, so `RequireRateLimiting` can follow. Needs `AddLineLogin`. |
+| `LineLiffLoginOptions` | `SignInScheme` (required) · `OnTokenValidated` (required) · `AllowedOrigins` · `QueryFriendship` (default `true`) · `MaxRequestBodyBytes` (default 16 KB). |
+| `LineLiffLoginContext` | `HttpContext` · `UserId` · `Name` · `Picture` · `Email` · `IsFriend` · `IdToken` · `RequestAborted`; no raw tokens. |
+| `LineLiffLoginResult.Success(principal, properties?, returnUrl?)` · `Fail()` | The host's decision; `returnUrl` must be a same-site relative path. |
+| `LineLiffUrl.Build(liffId, path?, query?)` | A `https://liff.line.me/…` address; `line.validation.invalid_liff_url` on failure. |
+| `LineShareTargetPicker.Validate(messages)` · `Serialize(messages)` | Checks the messages for `liff.shareTargetPicker`; `Serialize` returns the JSON array. |
+
+### Structured postback data
+
+| Member | What it does |
+| --- | --- |
+| `LinePostbackData.Empty` · `With(key, value)` | An immutable, ordered set of pairs; `With` returns a new instance. |
+| `Parse(data)` · `ParseAsync(data, store, ct)` | Never throws; `ParseAsync` first resolves an `ozl:` token. |
+| `Count` · `Keys` · `this[key]` · `TryGetValue` · `GetValueOrDefault` · `ContainsKey` | Read access. |
+| `ToDataString()` · `ToAction(label, displayText?)` · `ToActionAsync(store, label, …)` | Write it back; the async form stages data over 300 characters. |
+
+### Push quota guard
+
+| Member | What it does |
+| --- | --- |
+| `AddLinePushQuotaGuard(o => …)` | Registers the guard and its ledger (singletons). |
+| `LinePushQuotaOptions` | `CacheDuration` · `SnapshotMaxAge` · `MonthlyBudget` · `Tier3MinRemainingRatio` · `Tier2MinRemainingRatio` · `ReservationTimeout` · `AutoPurgeKeepMonths` · `ChannelName` · `UseJsonFile(path)`. |
+| `ILinePushQuotaGuard` | `TryReserveAsync(request)` · `CommitAsync(reservation, succeeded)` · `CommitAsync(reservation, sentRecipientKeys)` · `GetStatusAsync()` · `GetRecipientSentCountAsync(key, monthKey?)`. |
+| `LinePushReservationRequest.ForPush` · `ForMulticast` · `ForBroadcast` · `ForNarrowcast` | The request; broadcast and narrowcast take the cost from you. |
+| `LinePushQuotaDecision` · `LinePushReservation` · `LinePushRecipientRejection` · `LinePushQuotaStatus` | The answer, the receipt, a refused recipient, and the figures. |
+| `LinePushDenialReasons` · `LinePushQuotaSources` · `LinePushLedgerStatuses` | The strings: `recipient_cap` / `tier_reserve` / `quota_exhausted` / `quota_unknown`; `line` / `line_snapshot` / `local_budget` / `unlimited` / `unknown`; `reserved` / `sent` / `released`. |
+| `ILinePushRecipientPolicy.GetMonthlyCapAsync` | Your per-person cap; `null` is no cap. |
+| `ILinePushLedgerStore` · `InMemoryLinePushLedgerStore` · `JsonFileLinePushLedgerStore` · `LinePushLedgerEntry` | The ledger and its two built-in forms. |
+| `PushWithQuotaAsync` · `MulticastWithQuotaAsync` · `LineGuardedSendResult` | Reserve, send and commit in one call; `Sent` · `Decision` · `CommitError`. |
+| `LinePushQuotaMonths.GetMonthKey(instant)` | The `yyyy-MM` key in Japan time. |
+
 ### Multiple channels, event handlers and postback staging
 
 | Member | What it does |
@@ -923,7 +1162,7 @@ Outbox statuses: `PendingReview` → `Approved` / `Sent` / `Failed` / `Rejected`
 
 ### Error codes
 
-`line.not_configured` · `line.validation.too_many_recipients` · `line.validation.too_many_messages` · `line.validation.invalid_json` · `line.validation.too_many_quick_reply_items` · `line.validation.invalid_template` · `line.validation.invalid_imagemap` · `line.validation.invalid_loading_seconds` · `line.validation.invalid_page_size` · `line.validation.too_many_audience_members` · `line.validation.missing_template_variables` · `line.validation.invalid_auto_reply_rule` · `line.validation.invalid_message` · `line.validation.invalid_action` · `line.validation.invalid_webhook_endpoint` · `line.validation.invalid_liff_app` · `line.validation.invalid_date_range` · `line.validation.invalid_aggregation_unit` · `line.validation.invalid_rich_menu_batch` · `line.validation.no_recipients` · `line.validation.invalid_flex` · `line.mcp.outbox_not_found` · `line.mcp.outbox_invalid_status` · `line.mcp.image_fetch_failed` · `line.api.error` · `line.api.invalid_response` · `line.id_token.invalid_format` · `line.id_token.unsupported_algorithm` · `line.id_token.invalid_signature` · `line.id_token.invalid_issuer` · `line.id_token.invalid_audience` · `line.id_token.expired` · `line.id_token.nonce_mismatch` · `line.webhook.invalid_signature` · `line.webhook.invalid_payload` · `line.webhook.no_reply_token` · `line.webhook.reply_token_used` · `line.webhook.not_postback` · `line.postback.expired` · `line.validation.postback_data_too_long`
+`line.not_configured` · `line.validation.too_many_recipients` · `line.validation.too_many_messages` · `line.validation.invalid_json` · `line.validation.too_many_quick_reply_items` · `line.validation.invalid_template` · `line.validation.invalid_imagemap` · `line.validation.invalid_loading_seconds` · `line.validation.invalid_page_size` · `line.validation.too_many_audience_members` · `line.validation.missing_template_variables` · `line.validation.invalid_auto_reply_rule` · `line.validation.invalid_message` · `line.validation.invalid_action` · `line.validation.invalid_webhook_endpoint` · `line.validation.invalid_liff_app` · `line.validation.invalid_date_range` · `line.validation.invalid_aggregation_unit` · `line.validation.invalid_rich_menu_batch` · `line.validation.no_recipients` · `line.validation.invalid_flex` · `line.mcp.outbox_not_found` · `line.mcp.outbox_invalid_status` · `line.mcp.image_fetch_failed` · `line.api.error` · `line.api.invalid_response` · `line.id_token.invalid_format` · `line.id_token.unsupported_algorithm` · `line.id_token.invalid_signature` · `line.id_token.invalid_issuer` · `line.id_token.invalid_audience` · `line.id_token.expired` · `line.id_token.nonce_mismatch` · `line.webhook.invalid_signature` · `line.webhook.invalid_payload` · `line.webhook.no_reply_token` · `line.webhook.reply_token_used` · `line.webhook.not_postback` · `line.postback.expired` · `line.validation.postback_data_too_long` · `line.validation.invalid_liff_url` · `line.validation.share_target_picker` · `line.validation.invalid_postback_data` · `line.validation.invalid_push_quota_request` · `line.quota.ledger_unavailable` · `line.quota.reservation_not_found`
 
 These are a public contract and do not change once published.
 

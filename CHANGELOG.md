@@ -7,6 +7,152 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-11
+
+LIFF and push-budget helpers for sites that sign members in through LIFF and send them a few pushes a month: a LIFF
+sign-in endpoint for ASP.NET Core, a LIFF URL builder, a check for `liff.shareTargetPicker` messages, a structured
+postback data type, and a push quota guard that keeps a site inside its monthly message quota. No existing error code,
+category or method signature changed; every new member is additive.
+
+給「用 LIFF 讓會員登入、每月只發幾則推播」這類網站的 LIFF 與推播額度工具:ASP.NET Core 的 LIFF 登入端點、LIFF 網址組裝、
+`liff.shareTargetPicker` 訊息檢查、結構化的 postback 資料型別,以及讓網站不超出每月訊息額度的推播額度守門員。既有的錯誤代碼、
+分類與方法簽章都沒有變;所有新成員都是新增的。
+
+### Added
+
+- **`Ozakboy.Line.AspNetCore` — LIFF sign-in endpoint.** `app.MapLineLiffLogin(pattern, options => …)` maps a POST-only
+  endpoint. The front end sends `{ "idToken": "…", "accessToken": "…"(optional) }` as JSON. The endpoint checks the
+  `Origin` header (the `Referer` origin when there is none) against an allow-list — by default only the request's own
+  origin, normalised through `IdnHost` — and does so before it reads the body. It has LINE verify the id token, then checks
+  `aud`, `exp`, `sub` and `iss` locally. With an access token it also checks `client_id`, reads the profile to confirm that
+  the user ID equals `sub` (a different user is a 401), and then reads the friendship status. The host's `OnTokenValidated`
+  receives a `LineLiffLoginContext` and returns `LineLiffLoginResult.Success(principal, properties?, returnUrl?)` or
+  `Fail()`; the endpoint signs the principal in to `SignInScheme`. Success is `200 { userId, name, isFriend, returnUrl? }`;
+  an error is `{ "error": "<code>" }` with 400 `invalid_request`, 401 `invalid_token` or `login_rejected`, 403
+  `origin_not_allowed`, 503 `line_unavailable`. Every answer carries `Cache-Control: no-store`. `returnUrl` accepts only a
+  same-site relative path. It needs the core `services.AddLineLogin(...)`.
+  **`Ozakboy.Line.AspNetCore` — LIFF 登入端點。** `app.MapLineLiffLogin(pattern, options => …)` 掛上只收 POST 的端點。
+  前端以 JSON 送 `{ "idToken": "…", "accessToken": "…"(選填) }`。端點在讀內容**之前**先比對 `Origin` 標頭(沒有時改看
+  `Referer` 的 origin)與允許清單 —— 預設只允許請求自身的 origin,並以 `IdnHost` 正規化。接著請 LINE 驗證 id token,再
+  在本地比對 `aud`、`exp`、`sub` 與 `iss`。有 access token 時還會驗 `client_id`、查個人檔案確認 userId 等於 `sub`(不同人回
+  401),然後才查好友狀態。宿主的 `OnTokenValidated` 收到 `LineLiffLoginContext`,回傳
+  `LineLiffLoginResult.Success(principal, properties?, returnUrl?)` 或 `Fail()`;端點把 principal 簽入 `SignInScheme`。
+  成功是 `200 { userId, name, isFriend, returnUrl? }`;錯誤是 `{ "error": "<代碼>" }`,狀態碼 400 `invalid_request`、401
+  `invalid_token` 或 `login_rejected`、403 `origin_not_allowed`、503 `line_unavailable`。所有回應都帶
+  `Cache-Control: no-store`。`returnUrl` 只收本站相對路徑。需要核心的 `services.AddLineLogin(...)`。
+
+- **`Ozakboy.Line` — `LineLiffUrl.Build`.** Builds `https://liff.line.me/{liffId}/{path}?{query}` for a message action.
+  The LIFF ID must be digits, a hyphen, then alphanumerics, at most 64 characters. Every path segment and query component
+  is encoded with `Uri.EscapeDataString`, so callers pass unencoded text. A fragment, an empty or dot segment, a query key
+  that is empty or starts with `liff.`, and a result longer than the action URI limit all fail as the new
+  `line.validation.invalid_liff_url`.
+  **`Ozakboy.Line` — `LineLiffUrl.Build`。** 組出可放進訊息動作的 `https://liff.line.me/{liffId}/{path}?{query}`。LIFF ID
+  必須是「數字-英數字」且不超過 64 字。路徑的每一段與查詢參數的每個片段都以 `Uri.EscapeDataString` 編碼,所以呼叫端傳入
+  未編碼的原文。fragment、空段或 `.` 段、空的或以 `liff.` 開頭的查詢鍵,以及超過動作網址上限的結果,一律以新的
+  `line.validation.invalid_liff_url` 失敗。
+
+- **`Ozakboy.Line` — `LineShareTargetPicker.Validate` and `Serialize`.** Checks a message list before it goes to
+  `liff.shareTargetPicker`: 1 to 5 messages; only text, image, video, audio, location, template and Flex; no quick reply;
+  no `emojis` or `quoteToken` on a text message; and only URI actions inside a template or a Flex layout. Raw actions, Raw
+  Flex nodes and verbatim-JSON Flex cannot be inspected, so they fail. `Serialize` returns the JSON array, escaped so it can
+  sit in an HTML script block, for the front end to `JSON.parse` and hand to LIFF. A violation is the new
+  `line.validation.share_target_picker`; a message's own failure is returned as it is.
+  **`Ozakboy.Line` — `LineShareTargetPicker.Validate` 與 `Serialize`。** 在訊息交給 `liff.shareTargetPicker` 之前檢查:
+  1 到 5 則;只收文字、圖片、影片、音訊、位置、範本與 Flex;不能帶快速回覆;文字訊息不能帶 `emojis` 或 `quoteToken`;
+  範本與 Flex 裡只能有 URI 動作。Raw 動作、Raw Flex 節點與原樣 JSON 的 Flex 無法檢查,一律視為失敗。`Serialize`
+  回傳 JSON 陣列(已跳脫,可直接嵌進 HTML 的 script 區塊),前端 `JSON.parse` 後交給 LIFF。違規是新的
+  `line.validation.share_target_picker`;訊息自身的失敗原樣回傳。
+
+- **`Ozakboy.Line` — `LinePostbackData`.** An immutable, insertion-ordered set of `key=value` pairs written as
+  `key=value&key=value`, each side encoded with `Uri.EscapeDataString`. `Parse(data)` never throws, and `ParseAsync(data,
+  store)` first fetches the text behind an `ozl:` token. `With(key, value)` returns a new instance; `ToDataString()`,
+  `ToAction(label, displayText?)` and `ToActionAsync(store, label, …)` turn it back into a `PostbackAction` (the async form
+  stages data over 300 characters in the store). A malformed string, a repeated or empty key, or a token handed to the
+  synchronous `Parse` is the new `line.validation.invalid_postback_data`. Postback data has no signature, so it is never a
+  basis for an authorisation decision.
+  **`Ozakboy.Line` — `LinePostbackData`。** 不可變、保留插入順序的 `key=value` 集合,輸出成 `key=value&key=value`,
+  鍵與值各自以 `Uri.EscapeDataString` 編碼。`Parse(data)` 永不擲例外,`ParseAsync(data, store)` 遇到 `ozl:` 代碼時先向儲存體
+  取回原文。`With(key, value)` 回傳新實例;`ToDataString()`、`ToAction(label, displayText?)` 與
+  `ToActionAsync(store, label, …)` 轉回 `PostbackAction`(非同步版會把超過 300 字的資料暫存進儲存體)。格式錯誤、鍵重複或為空、
+  或把代碼交給同步的 `Parse`,都是新的 `line.validation.invalid_postback_data`。postback 資料沒有簽章,不得作為權限判斷的依據。
+
+- **`Ozakboy.Line` — push quota guard.** `services.AddLinePushQuotaGuard(options => …)` registers
+  `ILinePushQuotaGuard`, which reserves quota before a send and commits the outcome after it. Each request names a category
+  and an importance tier from 1 (most important) to 3. Tiers 2 and 3 must leave a share of the monthly quota after the send:
+  `Tier2MinRemainingRatio` 0.3 and `Tier3MinRemainingRatio` 0.6 by default, judged on the ratio **after** sending, so one
+  large tier 3 bulk send is refused instead of eating into the reserve. An optional `ILinePushRecipientPolicy` gives each
+  recipient a monthly cap (tier 1 is exempt). Reserving is indivisible with reading the remainder, a reservation that is not
+  committed is released after `ReservationTimeout` (ten minutes) when the ledger is next used, and the month turns over at
+  Japan time. LINE's figures are cached for ten minutes; after a failure the guard backs off, and may reuse the last good
+  snapshot for up to an hour. A `MonthlyBudget` replaces LINE's figures when LINE answers `none` or the lookup fails, and an
+  unknown quota lets only tier 1 through. A refusal is a successful `Result` carrying `LinePushQuotaDecision.DenialReason`
+  (`recipient_cap`, `tier_reserve`, `quota_exhausted`, `quota_unknown`). The ledger is an `ILinePushLedgerStore` — in
+  memory by default, `UseJsonFile(path)` for a file, or the host's own (an EF Core implementation is the intended route);
+  `AutoPurgeKeepMonths` can purge old months and is off by default. `PushWithQuotaAsync` and `MulticastWithQuotaAsync` wrap
+  reserve, send and commit and count an unknown outcome as sent; `GetStatusAsync` and `GetRecipientSentCountAsync` report
+  usage; `LinePushQuotaMonths.GetMonthKey` gives the `yyyy-MM` key (Japan time) for hosts that query the ledger themselves.
+  **`Ozakboy.Line` — 推播額度守門員。** `services.AddLinePushQuotaGuard(options => …)` 註冊 `ILinePushQuotaGuard`:送出前先預留
+  額度,送出後提交結果。每次請求帶一個類別與 1(最重要)到 3 的重要性分級。分級 2、3 送出後必須留下一定比例的月額度:
+  預設 `Tier2MinRemainingRatio` 0.3、`Tier3MinRemainingRatio` 0.6,看的是**送出之後**的比例,所以一次大量的分級 3 群發會被擋下,
+  而不是先放行再吃掉保留的額度。選配的 `ILinePushRecipientPolicy` 給每位收件人一個每月上限(分級 1 豁免)。「算剩餘」與「寫預留」
+  不可分割;沒提交的預留在帳本下次被用到時,於 `ReservationTimeout`(10 分鐘)後釋放;換月以日本時間為準。LINE 的額度數字快取
+  10 分鐘,查詢失敗後會退避,並可沿用上一次成功的快照最多 1 小時。LINE 回 `none`(不限量)或查詢失敗時,`MonthlyBudget` 取代 LINE
+  的數字;額度不明時只放行分級 1。拒絕是**成功的** `Result`,原因在 `LinePushQuotaDecision.DenialReason`(`recipient_cap`、
+  `tier_reserve`、`quota_exhausted`、`quota_unknown`)。帳本是 `ILinePushLedgerStore` —— 預設用記憶體,`UseJsonFile(path)` 用檔案,
+  或由宿主自己實作(預期用 EF Core);`AutoPurgeKeepMonths` 可清除舊月份,預設關閉。`PushWithQuotaAsync` 與
+  `MulticastWithQuotaAsync` 包好預留、送出、提交,並把結果不明記成已送;`GetStatusAsync` 與 `GetRecipientSentCountAsync` 回報用量;
+  `LinePushQuotaMonths.GetMonthKey` 給自己查帳本的宿主取得 `yyyy-MM`(日本時間)月份鍵。
+
+- **New error codes.** `line.validation.invalid_liff_url`, `line.validation.share_target_picker`,
+  `line.validation.invalid_postback_data`, `line.validation.invalid_push_quota_request` (a tier outside 1 to 3, an empty
+  category, empty or repeated recipients, a cost that is not positive, or bad commit arguments), `line.quota.ledger_unavailable`
+  (a damaged or unreadable ledger — the guard lets nothing through and never reads it as empty) and
+  `line.quota.reservation_not_found` (a commit whose reservation is not in the ledger).
+  **新增錯誤代碼。** `line.validation.invalid_liff_url`、`line.validation.share_target_picker`、
+  `line.validation.invalid_postback_data`、`line.validation.invalid_push_quota_request`(分級不在 1~3、類別為空、收件人為空或
+  重複、成本不是正數,或提交參數不合法)、`line.quota.ledger_unavailable`(帳本損毀或讀不到 —— 守門員一律不放行,絕不當成空帳本)
+  與 `line.quota.reservation_not_found`(提交時在帳本裡找不到那筆預留)。
+
+### Changed
+
+- **`Ozakboy.Line.AspNetCore`** turns off analyzer rules CA1054, CA1055 and CA1056, for the same reason as the core package:
+  addresses stay strings, so the `returnUrl` the host supplies reaches the front end exactly as given. This changes no
+  behaviour.
+  **`Ozakboy.Line.AspNetCore`** 關閉分析器規則 CA1054、CA1055 與 CA1056,理由與核心套件相同:位址一律維持 string,
+  宿主給的 `returnUrl` 才能原樣回到前端。行為沒有任何改變。
+
+- **`Ozakboy.Line.Mcp`** moves to 0.6.0 for version alignment only. Tool names, behaviour, the review queue and the key gate
+  are unchanged.
+  **`Ozakboy.Line.Mcp`** 只為對齊版號升到 0.6.0。工具名稱與行為、待審佇列與金鑰閘都沒有變。
+
+### Notes
+
+- The quota guard's lock protects concurrency **inside one process**. Running several instances against one ledger needs
+  protection of the host's own. The default and JSON-file ledgers are single-process too.
+  額度守門員的鎖只保護**同一個行程內**的並行。多個執行個體共用一個帳本時,需要宿主自己的保護;預設的記憶體帳本與 JSON 檔帳本
+  同樣只適用單一行程。
+- The JSON-file ledger rewrites the whole file on every write and reads it several times per decision, so it suits small
+  volumes — a few thousand records a month. Set `AutoPurgeKeepMonths` to keep it from growing; for larger volumes implement
+  `ILinePushLedgerStore`.
+  JSON 檔帳本每次寫入都重寫整個檔案、每次判決會讀好幾次,只適合小量(每月數千筆以內)。設定 `AutoPurgeKeepMonths` 避免檔案
+  無限成長;量大請自行實作 `ILinePushLedgerStore`。
+- The LIFF sign-in endpoint does **no rate limiting** and ships no front-end script. Add `RequireRateLimiting(...)` on the
+  builder `MapLineLiffLogin` returns. The Origin check is CSRF protection, not access control: a non-browser client can set
+  any header, so the id token verification is the real gate. Behind a reverse proxy, configure `ForwardedHeaders` or list the
+  public origin in `AllowedOrigins`.
+  LIFF 登入端點**不做限流**,也不附前端腳本。請在 `MapLineLiffLogin` 回傳的建構器上加 `RequireRateLimiting(...)`。Origin 檢查
+  是 CSRF 防護,不是存取控制:非瀏覽器的用戶端可以任意設定標頭,真正的把關是 id token 驗證。在反向代理後面時,請設定
+  `ForwardedHeaders`,或把對外的 origin 填進 `AllowedOrigins`。
+- `isFriend` from the LIFF endpoint is bound to the id token's identity: the endpoint reads it only after confirming that
+  the access token belongs to the same user as the id token. Do not link accounts in `OnTokenValidated` — the endpoint
+  requires no existing sign-in and a successful call overwrites the identity already signed in to that scheme.
+  LIFF 端點的 `isFriend` 已與 id token 的身分綁定:端點確認 access token 與 id token 是同一位使用者之後才查詢。不要在
+  `OnTokenValidated` 做帳號連結 —— 端點不要求既有登入,成功時還會覆蓋該方案目前已登入的身分。
+- The six new error code strings, the LIFF endpoint's status codes and `error` values, and the quota guard's denial reasons,
+  source strings and ledger status strings are a public contract and do not change once published.
+  六個新錯誤代碼的字串、LIFF 端點的狀態碼與 `error` 值,以及額度守門員的拒絕原因、來源字串與帳本狀態字串,都是公開契約,
+  發佈後不再更動。
+
 ## [0.5.0] - 2026-10-27
 
 A typed model for Flex messages: build a layout in C#, read the JSON from LINE's Flex Message Simulator back into the
@@ -734,7 +880,8 @@ and webhook endpoint on top.
   自己實作等於維護一份會隨協定改版而落後的實作 —— 落後的症狀是連接器連得上但工具清單是空的。
   核心與整合兩個套件不受影響。
 
-[Unreleased]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.2.0...v0.3.0

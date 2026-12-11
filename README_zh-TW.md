@@ -13,7 +13,7 @@ dotnet add package Ozakboy.Line.Mcp
 | 套件 | 裝來做什麼 |
 | --- | --- |
 | `Ozakboy.Line` | 核心。LINE Login、Messaging API、Webhook 驗簽與解析,加上訊息範本與關鍵字自動回覆。 |
-| `Ozakboy.Line.AspNetCore` | 整合。`AddLineLogin()` 認證方案與 `MapLineWebhook()` 端點。 |
+| `Ozakboy.Line.AspNetCore` | 整合。`AddLineLogin()` 認證方案、`MapLineWebhook()` 端點與 `MapLineLiffLogin()` LIFF 登入端點。 |
 | `Ozakboy.Line.Mcp` | 選配。把上面那些包成 MCP 工具,讓外部 AI 操作官方帳號 —— 預設只能提案,不能發送。 |
 
 需要 .NET 10。核心與整合套件除 Microsoft 官方套件與 `Ozakboy.*` 外零相依;MCP 套件另外相依官方的 `ModelContextProtocol.AspNetCore`(理由見「相容性」)。
@@ -538,6 +538,210 @@ await liff.DeleteAsync(liffId);
 
 ---
 
+## LIFF 登入
+
+`MapLineLiffLogin`(在 `Ozakboy.Line.AspNetCore`)是現成的「用 LIFF 登入」端點。LIFF 裡的頁面把 id token 送到你的伺服器,伺服器向 LINE 驗證後,把會員簽入**你自己的**認證方案。它需要核心的 `AddLineLogin(...)` 註冊,由它提供 `ILineLoginClient`。
+
+```csharp
+builder.Services.AddLineLogin(o =>
+{
+    o.ChannelId = builder.Configuration["Line:Login:ChannelId"]!;
+    o.ChannelSecret = builder.Configuration["Line:Login:ChannelSecret"]!;
+});
+
+app.MapLineLiffLogin("/liff/login", o =>
+{
+    o.SignInScheme = "Member";                          // 必填:任何能 SignIn 的方案,例如 cookie
+    o.AllowedOrigins.Add("https://example.com");        // 空清單 = 只允許請求自身的 origin
+    o.OnTokenValidated = async ctx =>                   // 必填:把 LINE 的使用者對應到你自己的會員
+    {
+        var members = ctx.HttpContext.RequestServices.GetRequiredService<IMemberService>();   // 你自己的程式
+        var member = await members.UpsertByLineUserIdAsync(ctx.UserId, ctx.Name, ctx.RequestAborted);
+        var identity = new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, member.Id.ToString())], "Member");
+        return LineLiffLoginResult.Success(new ClaimsPrincipal(identity), returnUrl: "/account");
+        // 要拒絕就回 LineLiffLoginResult.Fail():回應是 401 login_rejected
+    };
+}).RequireRateLimiting("liff-login");                   // 端點自己不限流
+```
+
+前端在 LIFF 裡以 JSON 送出 POST:
+
+```js
+const res = await fetch('/liff/login', {
+  method: 'POST',
+  credentials: 'same-origin',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ idToken: liff.getIDToken(), accessToken: liff.getAccessToken() }),   // accessToken 選填
+});
+const body = await res.json();   // 200:{ userId, name, isFriend, returnUrl? }   其他:{ error }
+```
+
+| 回應 | `error` | 意思 |
+| --- | --- | --- |
+| 200 | — | 已簽入。內容是 `{ userId, name, isFriend, returnUrl? }`;沒要求查詢或查不到時 `isFriend` 為 `null`。 |
+| 400 | `invalid_request` | 不是 JSON、沒有 `idToken`、內容類型不對,或內容超過 `MaxRequestBodyBytes`(16 KB)。 |
+| 401 | `invalid_token` | LINE 認為權杖不合法,或 `aud`、`client_id`、`exp`、`sub`、`iss` 不符,或 access token 與 id token 不是同一位使用者。 |
+| 401 | `login_rejected` | 你的 `OnTokenValidated` 回了 `Fail()`,或回的 principal 沒有任何已驗證的 identity。 |
+| 403 | `origin_not_allowed` | `Origin`(沒有時看 `Referer`)不在允許清單內。在讀內容之前就檢查。 |
+| 503 | `line_unavailable` | 連不上 LINE(網路、逾時、5xx、429)或 LINE Login 沒設定。權杖本身沒問題,稍後再試。 |
+
+所有回應(含錯誤)都帶 `Cache-Control: no-store`。錯誤內容只有 `{ "error": "<代碼>" }`,不會轉述 LINE 的回應。
+
+- **檢查了什麼。** 先由 LINE 驗證 id token;端點再自己比對 `aud`(對 Login 頻道 ID)、`exp`、非空白的 `sub`,以及 `iss` 必須是 `https://access.line.me`。有 access token 時還會驗 `client_id`、查個人檔案確認 userId 等於 `sub`,之後才查好友狀態 —— 所以 `isFriend` 絕不會是別人的。好友狀態查不到不會擋下登入(`isFriend` 維持 `null`);`QueryFriendship = false` 可關閉查詢。
+- **Origin 檢查是 CSRF 防護,不是存取控制。** 非瀏覽器的用戶端可以送任何標頭。真正的把關是 id token,所以請照上面加 `RequireRateLimiting`。在反向代理後面時,`Request.Scheme` 與 `Request.Host` 可能是內網的值:請設定 `ForwardedHeaders`,或把對外的 origin 填進 `AllowedOrigins`(非空清單**只**允許它列出的)。Unicode 網域以 `IdnHost` 比對,所以能對上瀏覽器送的 punycode。
+- **不要在 `OnTokenValidated` 做帳號連結。** 端點不要求既有登入,成功時還會覆蓋該方案目前已登入的身分。把 LINE 綁到既有帳號,請另開一個要求使用者已登入的端點。id token 是 bearer 憑證:不要寫進日誌、網址或第三方請求(交給 `OnTokenValidated` 的脈絡刻意不含原始權杖)。
+- **`returnUrl`** 只收本站相對路徑:以 `/` 開頭、不以 `//` 或 `/\` 開頭、不含反斜線、控制字元與空白;其他值會讓 `Success(...)` 擲 `ArgumentException`,因為那是你程式的錯誤,不是請求的錯誤。前端常直接導向它,絕對網址會變成開放轉址。
+- `MapLineLiffLogin` 在**掛端點當下**讀取設定,若 `ILineLoginClient` 沒註冊、缺少 `SignInScheme` 或 `OnTokenValidated`、或 `AllowedOrigins` 有不是 origin 的項目,當下就擲 `InvalidOperationException`。委派自己擲出的例外不會被吞掉。
+
+---
+
+## LIFF 連結與分享
+
+`LineLiffUrl.Build` 組出給訊息按鈕用的 `https://liff.line.me/{liffId}/{path}?{query}` 網址。傳入未編碼的文字就好;路徑的每一段與查詢的每個值都會替你編碼。
+
+```csharp
+var url = LineLiffUrl.Build(
+    "1234567890-AbCdEfGh",
+    path: "/booking/confirm",
+    query: [new KeyValuePair<string, string?>("date", "2026-12-24")]);
+// url.GetValueOrThrow() == "https://liff.line.me/1234567890-AbCdEfGh/booking/confirm?date=2026-12-24"
+
+var button = new UriAction(url.GetValueOrThrow()) { Label = "立即預約" };
+```
+
+LIFF ID 必須是「數字、連字號、英數字」(最長 64 字)。fragment(`#`)、路徑裡的 `?` 或反斜線、空段或 `.` 段、空的查詢鍵、以 `liff.` 開頭的鍵(LIFF 自己用的),以及超過動作上限 1000 字的結果,都以 `line.validation.invalid_liff_url` 失敗。
+
+`LineShareTargetPicker` 在頁面載入**之前**檢查你要交給 `liff.shareTargetPicker` 的訊息,免得使用者按了分享才看到 LIFF 報錯。
+
+```csharp
+var json = LineShareTargetPicker.Serialize([new TextMessage("一起來逛聖誕市集!")]);
+if (json.IsFailure) { /* line.validation.share_target_picker,或訊息自身的失敗 */ }
+```
+
+```html
+<div id="share" data-messages="@json.GetValueOrThrow()"></div>
+<script>
+  document.querySelector('#share').addEventListener('click', async (e) => {
+    const messages = JSON.parse(e.currentTarget.dataset.messages);
+    await liff.shareTargetPicker(messages);
+  });
+</script>
+```
+
+分享選擇器是以使用者的名義送出,而且分享出去的訊息背後沒有 webhook,所以規則和推播不同:1 到 5 則;只收文字、圖片、影片、音訊、位置、範本與 Flex;不能帶快速回覆;文字訊息不能帶 `emojis` 或 `quoteToken`;範本與 Flex 版面裡**只能是 URI 動作**。`RawAction`、`RawFlexContainer`、`RawFlexComponent` 與原樣 JSON 的 Flex 無法逐一檢查,一律視為失敗。`Validate(messages)` 只檢查;`Serialize(messages)` 檢查後回傳 JSON 陣列(已跳脫,可放進 HTML 屬性或 script 區塊)。
+
+---
+
+## 結構化 postback 資料
+
+`LinePostbackData` 讀寫 postback `data` 的 `key=value&key=value` 形式,不必再手組字串或手切字串。
+
+```csharp
+var data = LinePostbackData.Empty.With("action", "confirm").With("orderId", "A100");
+var action = await data.ToActionAsync(postbackStore, "確認", displayText: "確認");   // 超過 300 字會暫存
+// 沒有儲存體:資料太長時 data.ToAction("確認") 會以 line.validation.postback_data_too_long 失敗
+```
+
+```csharp
+// 在 webhook 處理常式裡:
+var raw = await context.ResolvePostbackDataAsync(ct);
+if (raw.IsFailure) return;
+var parsed = LinePostbackData.Parse(raw.GetValueOrThrow());   // 手上是原始的暫存代碼時改用 ParseAsync(data, store)
+if (parsed.IsSuccess && parsed.GetValueOrThrow().TryGetValue("orderId", out var orderId))
+{
+    // 拿 orderId 去查「你自己的」資料,並確認它屬於 webhookEvent.Source.UserId
+}
+```
+
+鍵與值各自以 `Uri.EscapeDataString` 編碼;讀取時 `+` 是字面的加號,不是空白。這個型別不可變、保留插入順序:`With` 回傳新實例,鍵空白或重複時擲 `ArgumentException`(那是程式錯誤)。`Parse` 永不擲例外:不完整的 `%` 跳脫、不是 UTF-8 的位元組、鍵重複或空白、或把暫存代碼交給同步的 `Parse`,都是 `line.validation.invalid_postback_data`。空段會略過,沒有 `=` 的段落值為空字串。
+
+**postback 資料沒有簽章。** 使用者 —— 或任何能對你的 webhook 送請求的人 —— 都能把它改成任意內容,所以絕不要只靠它判斷誰能做什麼。請從事件取 `Source.UserId`,再回頭查你自己的資料。
+
+---
+
+## 推播額度守門員
+
+一個 Messaging channel 有每月訊息額度,小站很容易因為一次不小心的送出就燒光。`ILinePushQuotaGuard` 讓每次送出都先**預留**額度、送出後**提交**結果,並拒絕那些會吃掉你想留給更重要訊息的保留量的送出。
+
+```csharp
+builder.Services.AddLineMessaging(o => { /* 守門員透過這個用戶端查額度 */ });
+
+// 有自己的帳本就先註冊(見下方「把帳本放進 EF Core」):
+// builder.Services.AddSingleton<ILinePushLedgerStore, EfLinePushLedgerStore>();
+builder.Services.AddSingleton<ILinePushRecipientPolicy, MemberPushPolicy>();   // 選配:每人上限
+builder.Services.AddLinePushQuotaGuard(o =>
+{
+    o.MonthlyBudget = 200;                         // 選配:LINE 回「不限量」或查詢失敗時的本地總額
+    o.UseJsonFile("data/line-push-ledger.json");   // 省略就用記憶體帳本
+    o.AutoPurgeKeepMonths = 2;                     // 選配:保留本月與上個月;預設關閉
+});
+```
+
+```csharp
+// 選配的每人每月上限,例如依會員等級(這裡 4 / 8 / 15,預設 8)。
+public sealed class MemberPushPolicy(IDbContextFactory<AppDbContext> dbFactory) : ILinePushRecipientPolicy
+{
+    public async ValueTask<int?> GetMonthlyCapAsync(string recipientKey, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var level = await db.Members.Where(m => m.LineUserId == recipientKey)
+            .Select(m => (int?)m.Level).FirstOrDefaultAsync(cancellationToken);
+        return level switch { 1 => 4, 3 => 15, _ => 8 };   // 回 null 代表「沒有上限」
+    }
+}
+```
+
+透過包裝方法送出,它會替你預留、送出、提交:
+
+```csharp
+var result = await guard.PushWithQuotaAsync(
+    messaging, userId, [new TextMessage("您的預約是明天。")],
+    category: "reminder", tier: 2, cancellationToken: ct);
+
+if (result.IsFailure) { /* 請求不合法、帳本故障,或送出本身失敗(保留原錯誤) */ }
+else if (!result.GetValueOrThrow().Sent)
+{
+    var why = result.GetValueOrThrow().Decision.DenialReason;   // recipient_cap | tier_reserve | quota_exhausted | quota_unknown
+}
+// MulticastWithQuotaAsync(messaging, userIds, messages, category, tier, …) 只送給 Decision.AllowedRecipients
+```
+
+或手動操作,用在包裝方法涵蓋不到的送出(例如 broadcast,成本是你提供的好友數):
+
+```csharp
+var reserved = await guard.TryReserveAsync(LinePushReservationRequest.ForBroadcast(friendCount, "newsletter", tier: 3), ct);
+if (reserved.IsFailure || !reserved.GetValueOrThrow().IsAllowed) return;      // 拒絕 = 成功的結果,IsAllowed 為 false
+var reservation = reserved.GetValueOrThrow().Reservation!;
+
+var sent = await messaging.BroadcastAsync(messages);
+await guard.CommitAsync(reservation, succeeded: sent.IsSuccess, CancellationToken.None);   // 送出後一定要提交
+// multicast 只送達一部分?guard.CommitAsync(reservation, sentRecipientKeys, ct) 只把那些人標為已送
+```
+
+- **分級。** 1 最重要、3 最不重要。分級 1 只有在剩餘額度付不起成本時才會被拒。分級 2、3 在這次送出**之後**必須還留有一定比例的月總額:預設 30%(`Tier2MinRemainingRatio`)與 60%(`Tier3MinRemainingRatio`),所以一次大量的分級 3 群發會被拒絕,而不是放行後吃掉保留量。剩餘量已扣掉在途的預留。
+- **每人上限。** `ILinePushRecipientPolicy` 只對分級 2、3、逐收件人詢問一次(multicast 最多 500 次),且在守門員的鎖之外;分級 1 豁免。請自行快取答案。已送與預留中的訊息都算進上限。multicast 會放行仍在上限內的收件人,其餘列在 `RejectedRecipients`。
+- **總額從哪來。** LINE 自己的額度與用量,快取 10 分鐘(`CacheDuration`);查詢失敗後守門員等一分鐘才再問。LINE 回 `none`(不限量)或失敗且有設 `MonthlyBudget` 時,改用本地預算,用量取自帳本(查詢失敗時以預算為準,所以預算應設成不大於 LINE 實際的月額度)。沒有預算時,失敗會沿用上一次成功的快照最多 1 小時(`SnapshotMaxAge`),超過就是額度不明,**只放行分級 1**。`GetStatusAsync()` 回報數字與它的 `Source`(`line`、`line_snapshot`、`local_budget`、`unlimited`、`unknown`)。
+- **月份以日本時間為準。** LINE 的額度在 UTC+9 換月,所以帳本的 `MonthKey`(`yyyy-MM`)也是。自己查帳本時請用 `LinePushQuotaMonths.GetMonthKey(instant)`。
+- **一直沒提交的預留會在 `ReservationTimeout`(10 分鐘)後釋放**,而且是被動的:下一次 `TryReserveAsync` 或 `GetStatusAsync` 才會釋放,沒有計時器。包裝方法會替你提交,並把**結果不明記成已送**(網路失敗、逾時、408、429、5xx、讀不懂的回應,或送出時擲了例外):守門員存在的目的是不超賣,寧可多算,也不要讓實際已送出的訊息漏出帳外。只有 LINE 確定拒收(HTTP 4xx,408 與 429 除外)或送出前就失敗的本地錯誤才會釋放預留。送出成功後提交失敗,會放在 `LineGuardedSendResult.CommitError`,訊息仍回報為已送。
+- **單一行程。** 守門員的鎖只保護單一行程內的並行。多個執行個體共用一個帳本時,需要你自己的保護。記憶體帳本重啟就沒了;JSON 檔帳本每次寫入都重寫整個檔案,最多適合每月數千筆。
+
+### 把帳本放進 EF Core
+
+對你自己的資料庫實作 `ILinePushLedgerStore`;介面的形狀就是要讓 LINQ 好寫。守門員在自己的鎖內完成「讀、算、寫」,所以每個方法只要自身執行緒安全就好 —— 不必做原子的「檢查後新增」。
+
+- **註冊為 singleton**,並注入 `IDbContextFactory<TContext>`(或 `IServiceScopeFactory`),不要注入 scoped 的 `DbContext`:singleton 的守門員會一直持有這個儲存體。請在 `AddLinePushQuotaGuard` **之前**註冊你的儲存體;守門員用的是 `TryAdd`。
+- `AddAsync` 新增紀錄。`UpdateStatusAsync(ids, status, updatedAt)` 把列出的紀錄改成該狀態與時間並回傳筆數 —— **不得**依原狀態過濾,該不該改由守門員判斷。狀態會走 `reserved` → `sent`、`reserved` → `released`、`released` → `sent`(預留逾時釋放後訊息其實送出了);`sent` 不會被改回去。
+- `ListMonthAsync(monthKey)` 列出該月所有紀錄。`GetRecipientUsageAsync(keys, monthKey, includeReserved)` 回傳每個鍵的 `Cost` 合計 —— 已送,要求時再加預留中 —— 而且每個傳入的鍵都要有一筆(沒有紀錄為 0)。
+- `ReleaseExpiredAsync(createdBefore, updatedAt)` 把 `CreatedAt <= createdBefore` 的 `reserved` 紀錄改成 `released`,跨**所有**月份,並回傳筆數。`PurgeBeforeAsync(monthKey)` 刪除 `MonthKey` 小於指定值的紀錄(只有設了 `AutoPurgeKeepMonths` 才會被呼叫)。
+- 資料庫讀寫失敗時,回失敗的 `Result` 並用 `LineErrorCodes.QuotaLedgerUnavailable`。守門員這時一律不放行,絕不把故障當成空帳本。
+- broadcast 與 narrowcast 的紀錄 `RecipientKey` 為 `null`,不算進任何人的上限。跨月的預留算在**預留當月**。
+- 建議的資料表:`Id`(主鍵)、`RecipientKey`(可為 null)、`Category`、`Tier`、`Cost`、`MonthKey`(`char(7)`)、`Status`、`CreatedAt`、`UpdatedAt`;索引 `(MonthKey, RecipientKey, Status)` 與 `(MonthKey, Status)`。只存這些 —— 絕不存訊息內容。
+- SQLite 的 EF Core 提供者無法轉譯 `CreatedAt <= createdBefore` 這類 `DateTimeOffset` 比較;請存 UTC ticks 或 `DateTime` 欄位,或在記憶體做比較。
+- 直接從資料表統計用量時,要略過比 `now - ReservationTimeout` 更舊的 `reserved` 紀錄:釋放是被動的。
+
+---
+
 ## 多 channel
 
 一個站台、多個官方帳號。每個 channel 用名稱註冊;未具名的註冊是**預設 channel**,名稱是空字串。
@@ -843,6 +1047,41 @@ builder.Services.AddMcpServer()
 
 以 `AddLineLiff(options)` 或 `AddLineLiff(configuration)` 註冊,走自己的具名 `HttpClient`,用 Login 頻道的權杖。
 
+### LIFF 登入、連結與分享
+
+| 成員 | 做什麼 |
+| --- | --- |
+| `app.MapLineLiffLogin(pattern, o => …)` | 只收 POST 的 LIFF 登入端點(`Ozakboy.Line.AspNetCore`);回傳建構器,可再接 `RequireRateLimiting`。需要 `AddLineLogin`。 |
+| `LineLiffLoginOptions` | `SignInScheme`(必填)· `OnTokenValidated`(必填)· `AllowedOrigins` · `QueryFriendship`(預設 `true`)· `MaxRequestBodyBytes`(預設 16 KB)。 |
+| `LineLiffLoginContext` | `HttpContext` · `UserId` · `Name` · `Picture` · `Email` · `IsFriend` · `IdToken` · `RequestAborted`;不含原始權杖。 |
+| `LineLiffLoginResult.Success(principal, properties?, returnUrl?)` · `Fail()` | 宿主的決定;`returnUrl` 必須是本站相對路徑。 |
+| `LineLiffUrl.Build(liffId, path?, query?)` | 組出 `https://liff.line.me/…` 網址;失敗為 `line.validation.invalid_liff_url`。 |
+| `LineShareTargetPicker.Validate(messages)` · `Serialize(messages)` | 檢查要給 `liff.shareTargetPicker` 的訊息;`Serialize` 回傳 JSON 陣列。 |
+
+### 結構化 postback 資料
+
+| 成員 | 做什麼 |
+| --- | --- |
+| `LinePostbackData.Empty` · `With(key, value)` | 不可變、有順序的鍵值集合;`With` 回傳新實例。 |
+| `Parse(data)` · `ParseAsync(data, store, ct)` | 永不擲例外;`ParseAsync` 會先還原 `ozl:` 代碼。 |
+| `Count` · `Keys` · `this[key]` · `TryGetValue` · `GetValueOrDefault` · `ContainsKey` | 讀取。 |
+| `ToDataString()` · `ToAction(label, displayText?)` · `ToActionAsync(store, label, …)` | 寫回去;非同步版會暫存超過 300 字的資料。 |
+
+### 推播額度守門員
+
+| 成員 | 做什麼 |
+| --- | --- |
+| `AddLinePushQuotaGuard(o => …)` | 註冊守門員與帳本(singleton)。 |
+| `LinePushQuotaOptions` | `CacheDuration` · `SnapshotMaxAge` · `MonthlyBudget` · `Tier3MinRemainingRatio` · `Tier2MinRemainingRatio` · `ReservationTimeout` · `AutoPurgeKeepMonths` · `ChannelName` · `UseJsonFile(path)`。 |
+| `ILinePushQuotaGuard` | `TryReserveAsync(request)` · `CommitAsync(reservation, succeeded)` · `CommitAsync(reservation, sentRecipientKeys)` · `GetStatusAsync()` · `GetRecipientSentCountAsync(key, monthKey?)`。 |
+| `LinePushReservationRequest.ForPush` · `ForMulticast` · `ForBroadcast` · `ForNarrowcast` | 請求;broadcast 與 narrowcast 的成本由你提供。 |
+| `LinePushQuotaDecision` · `LinePushReservation` · `LinePushRecipientRejection` · `LinePushQuotaStatus` | 判決、預留憑證、被拒的收件人,以及額度數字。 |
+| `LinePushDenialReasons` · `LinePushQuotaSources` · `LinePushLedgerStatuses` | 字串:`recipient_cap` / `tier_reserve` / `quota_exhausted` / `quota_unknown`;`line` / `line_snapshot` / `local_budget` / `unlimited` / `unknown`;`reserved` / `sent` / `released`。 |
+| `ILinePushRecipientPolicy.GetMonthlyCapAsync` | 你的每人上限;`null` 是沒有上限。 |
+| `ILinePushLedgerStore` · `InMemoryLinePushLedgerStore` · `JsonFileLinePushLedgerStore` · `LinePushLedgerEntry` | 帳本與兩種內建實作。 |
+| `PushWithQuotaAsync` · `MulticastWithQuotaAsync` · `LineGuardedSendResult` | 一次呼叫完成預留、送出、提交;`Sent` · `Decision` · `CommitError`。 |
+| `LinePushQuotaMonths.GetMonthKey(instant)` | 日本時間的 `yyyy-MM` 月份鍵。 |
+
 ### 多 channel、事件處理常式與 postback 暫存
 
 | 成員 | 做什麼 |
@@ -923,7 +1162,7 @@ builder.Services.AddMcpServer()
 
 ### 錯誤代碼
 
-`line.not_configured` · `line.validation.too_many_recipients` · `line.validation.too_many_messages` · `line.validation.invalid_json` · `line.validation.too_many_quick_reply_items` · `line.validation.invalid_template` · `line.validation.invalid_imagemap` · `line.validation.invalid_loading_seconds` · `line.validation.invalid_page_size` · `line.validation.too_many_audience_members` · `line.validation.missing_template_variables` · `line.validation.invalid_auto_reply_rule` · `line.validation.invalid_message` · `line.validation.invalid_action` · `line.validation.invalid_webhook_endpoint` · `line.validation.invalid_liff_app` · `line.validation.invalid_date_range` · `line.validation.invalid_aggregation_unit` · `line.validation.invalid_rich_menu_batch` · `line.validation.no_recipients` · `line.validation.invalid_flex` · `line.mcp.outbox_not_found` · `line.mcp.outbox_invalid_status` · `line.mcp.image_fetch_failed` · `line.api.error` · `line.api.invalid_response` · `line.id_token.invalid_format` · `line.id_token.unsupported_algorithm` · `line.id_token.invalid_signature` · `line.id_token.invalid_issuer` · `line.id_token.invalid_audience` · `line.id_token.expired` · `line.id_token.nonce_mismatch` · `line.webhook.invalid_signature` · `line.webhook.invalid_payload` · `line.webhook.no_reply_token` · `line.webhook.reply_token_used` · `line.webhook.not_postback` · `line.postback.expired` · `line.validation.postback_data_too_long`
+`line.not_configured` · `line.validation.too_many_recipients` · `line.validation.too_many_messages` · `line.validation.invalid_json` · `line.validation.too_many_quick_reply_items` · `line.validation.invalid_template` · `line.validation.invalid_imagemap` · `line.validation.invalid_loading_seconds` · `line.validation.invalid_page_size` · `line.validation.too_many_audience_members` · `line.validation.missing_template_variables` · `line.validation.invalid_auto_reply_rule` · `line.validation.invalid_message` · `line.validation.invalid_action` · `line.validation.invalid_webhook_endpoint` · `line.validation.invalid_liff_app` · `line.validation.invalid_date_range` · `line.validation.invalid_aggregation_unit` · `line.validation.invalid_rich_menu_batch` · `line.validation.no_recipients` · `line.validation.invalid_flex` · `line.mcp.outbox_not_found` · `line.mcp.outbox_invalid_status` · `line.mcp.image_fetch_failed` · `line.api.error` · `line.api.invalid_response` · `line.id_token.invalid_format` · `line.id_token.unsupported_algorithm` · `line.id_token.invalid_signature` · `line.id_token.invalid_issuer` · `line.id_token.invalid_audience` · `line.id_token.expired` · `line.id_token.nonce_mismatch` · `line.webhook.invalid_signature` · `line.webhook.invalid_payload` · `line.webhook.no_reply_token` · `line.webhook.reply_token_used` · `line.webhook.not_postback` · `line.postback.expired` · `line.validation.postback_data_too_long` · `line.validation.invalid_liff_url` · `line.validation.share_target_picker` · `line.validation.invalid_postback_data` · `line.validation.invalid_push_quota_request` · `line.quota.ledger_unavailable` · `line.quota.reservation_not_found`
 
 這些字串是公開契約,發佈後不再更動。
 
