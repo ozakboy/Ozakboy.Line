@@ -11,9 +11,15 @@
 
     <PackageProjectUrl>https://github.com/ozakboy/Ozakboy.Line</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ozakboy/Ozakboy.Line</RepositoryUrl>
-    <PackageReleaseNotes>0.5.0: version alignment only; the typed Flex model lives in Ozakboy.Line. Webhook endpoints, the Login authentication scheme and their contracts are unchanged. See https://github.com/ozakboy/Ozakboy.Line/blob/main/CHANGELOG.md</PackageReleaseNotes>
+    <PackageReleaseNotes>0.6.0: a LIFF sign-in endpoint. New: MapLineLiffLogin, LineLiffLoginOptions, LineLiffLoginContext and LineLiffLoginResult. The front end POSTs the id token it got from LIFF (and optionally the access token) as JSON; the endpoint checks the Origin (or Referer) against an allow-list, has LINE verify the id token, checks aud, exp, sub and iss locally, confirms an access token belongs to the same user before it reads the friendship status, hands a verified context to the host's OnTokenValidated, and signs the principal it returns in to the host's authentication scheme. Answers are 200 with userId, name, isFriend and returnUrl, or an error body with 400 invalid_request, 401 invalid_token or login_rejected, 403 origin_not_allowed, 503 line_unavailable; every answer is no-store. The endpoint does no rate limiting (add RequireRateLimiting), and the Origin check is CSRF protection, not access control. Webhook endpoints, the Login authentication scheme and their contracts are unchanged. See https://github.com/ozakboy/Ozakboy.Line/blob/main/CHANGELOG.md</PackageReleaseNotes>
 
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+
+    <!--
+      CA1054 / CA1055 / CA1056:理由同核心套件 —— 位址一律維持 string,不繞一趟 System.Uri 被正規化。
+                                LIFF 登入的 returnUrl 由宿主給、原樣回給前端,正規化過就不是宿主給的那個字串了。
+    -->
+    <NoWarn>$(NoWarn);CA1054;CA1055;CA1056</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
