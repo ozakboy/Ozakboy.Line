@@ -128,6 +128,28 @@ public static partial class LineErrorCodes
     public const string McpOutboxInvalidStatus = "line.mcp.outbox_invalid_status";
 
     /// <summary>
+    /// 抹除待發項目的收件人時,<c>userId</c> 為 <see langword="null"/>、空白,或不是 <c>U</c> 加 32 個小寫十六進位字元的格式(0.6.1)。
+    /// The <c>userId</c> given for erasing a recipient from the outbox was <see langword="null"/>, blank, or not
+    /// shaped as <c>U</c> plus 32 lowercase hexadecimal characters (0.6.1).
+    /// </summary>
+    public const string McpOutboxInvalidRecipient = "line.mcp.outbox_invalid_recipient";
+
+    /// <summary>
+    /// 待發佇列的儲存體不支援原子操作,無法安全抹除收件人(0.6.1)。
+    /// The outbox store does not support atomic operations, so a recipient cannot be erased safely (0.6.1).
+    /// </summary>
+    /// <remarks>
+    /// 自訂的 store 要實作 <c>ILineMcpOutboxAtomicStore</c> 才有抹除與並發核准的保證。
+    /// 這個失敗的錯誤分類是 <c>Validation</c>,但它代表<b>儲存體的能力不支援</b>,<b>不是輸入有誤</b>:
+    /// 呼叫端改輸入重試沒有用,要換成有實作原子介面的 store。
+    /// A custom store has to implement <c>ILineMcpOutboxAtomicStore</c> to get erasure and concurrent-approval
+    /// guarantees. The failure's error category is <c>Validation</c>, but it means the <b>store's capability is
+    /// not supported</b>, <b>not that the input was wrong</b>: retrying with different input cannot help, and the
+    /// host needs a store that implements the atomic interface.
+    /// </remarks>
+    public const string McpOutboxRedactUnsupported = "line.mcp.outbox_redact_unsupported";
+
+    /// <summary>
     /// 圖文選單圖片抓取失敗:位址連不上、型別不是 JPEG / PNG,或超過大小上限。
     /// Fetching the rich menu image failed: the address could not be reached, the type was neither JPEG nor PNG,
     /// or it exceeded the size cap.

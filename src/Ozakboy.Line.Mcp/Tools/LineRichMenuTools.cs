@@ -233,7 +233,14 @@ public sealed class LineRichMenuTools
             CreatedAt = now,
         };
 
-        var queued = await _outbox.AddAsync(item, cancellationToken).ConfigureAwait(false);
+        // 寫入待審在服務的共享鎖內進行,讓抹除等它寫完。直接模式接著走的 ApproveAndSendAsync 自己會再取共享鎖,
+        // 所以這裡只包住寫入、不包住核准(共享鎖不可重入)。
+        // The write happens under the service's shared lock, so an erasure waits for it. Direct mode goes on to
+        // ApproveAndSendAsync, which takes the shared lock itself, so only the write is wrapped here and not the
+        // approval (the shared lock is not reentrant).
+        var queued = await LineMcpOutboxService
+            .RunSharedIfSupportedAsync(_service, () => _outbox.AddAsync(item, cancellationToken), cancellationToken)
+            .ConfigureAwait(false);
 
         if (options.SendMode == LineMcpSendMode.Review)
         {

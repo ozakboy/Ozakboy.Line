@@ -66,4 +66,53 @@ public interface ILineMcpOutboxService
     /// than one that refuses plainly.
     /// </remarks>
     Task<Result<LineMcpOutboxItem>> CancelAsync(string id, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 從整個待發佇列抹除某位收件人(宿主刪除會員時呼叫,0.6.1)。
+    /// Erases one recipient from the whole outbox, for a host to call when it deletes a member (0.6.1).
+    /// </summary>
+    /// <param name="userId">要抹除的 LINE userId。The LINE userId to erase.</param>
+    /// <param name="cancellationToken">取消權杖。The cancellation token.</param>
+    /// <returns>
+    /// 統計;<paramref name="userId"/> 為空白、或不是 <c>U</c> 加 32 個小寫十六進位字元的格式時為
+    /// <see cref="LineErrorCodes.McpOutboxInvalidRecipient"/>,store 不支援原子操作時為
+    /// <see cref="LineErrorCodes.McpOutboxRedactUnsupported"/> 的失敗。
+    /// 預期內的失敗不擲例外;取消權杖被觸發時可能擲 <see cref="OperationCanceledException"/>。
+    /// The tally; a <see cref="LineErrorCodes.McpOutboxInvalidRecipient"/> failure for a blank
+    /// <paramref name="userId"/> or one not shaped as <c>U</c> plus 32 lowercase hexadecimal characters, and
+    /// <see cref="LineErrorCodes.McpOutboxRedactUnsupported"/> when the store does not support atomic operations.
+    /// Expected failures do not throw; a triggered cancellation token may throw
+    /// <see cref="OperationCanceledException"/>.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// 對<b>每一筆</b>項目:單人推播收件人是該人、或群發的 <c>userIds</c> 含該人,待審的會被取消(群發移除後仍有他人則維持待審,
+    /// 只移除該人);其他狀態只遮蔽、狀態不動。另外所有項目的內容 JSON 字串值、摘要與錯誤訊息裡出現的該 userId 字面值,
+    /// 一律換成 <see cref="LineMcpOutboxRedaction.RedactedValue"/>。內容無法解析為 JSON 的項目(含重複的屬性名稱)改以原始字串
+    /// 序數替換,筆數見 <see cref="LineMcpOutboxRedactResult.UnparsableCount"/>。冪等:再呼叫一次回全 0。
+    /// For <b>every</b> item: a pending push to that person, or a pending multicast whose <c>userIds</c> contains
+    /// them, is cancelled (a multicast that still has others stays pending with just that person removed); items in
+    /// any other status are only masked and keep their status. In addition, every occurrence of the userId in an
+    /// item's payload string values, summary and error message is replaced with
+    /// <see cref="LineMcpOutboxRedaction.RedactedValue"/>. An item whose payload cannot be parsed as JSON
+    /// (duplicate property names included) gets an ordinal replacement on the raw string instead, counted in
+    /// <see cref="LineMcpOutboxRedactResult.UnparsableCount"/>. It is idempotent: a second call answers all zeros.
+    /// </para>
+    /// <para>
+    /// <b>保證範圍</b>:回傳之前已經開始的核准、MCP 工具的提案寫入與直送都已完成並被抹除;回傳之後,不會再以原收件人送出既有的紀錄。
+    /// 已刪除會員之後的新提案與新直送要由宿主自己阻擋。
+    /// <b>Scope of the guarantee</b>: every approval, MCP-tool proposal write and direct send that had started before
+    /// it returns has finished and been erased; after it returns, no existing record is sent to the original
+    /// recipient. New proposals and direct sends for a member already deleted must be blocked by the host itself.
+    /// </para>
+    /// <para>
+    /// 預設實作回 <see cref="LineErrorCodes.McpOutboxRedactUnsupported"/>,讓既有的自訂實作與 mock 不必修改。
+    /// The default implementation answers <see cref="LineErrorCodes.McpOutboxRedactUnsupported"/>, so existing custom
+    /// implementations and mocks need no change.
+    /// </para>
+    /// </remarks>
+    Task<Result<LineMcpOutboxRedactResult>> RedactRecipientAsync(string userId, CancellationToken cancellationToken = default) =>
+        Task.FromResult<Result<LineMcpOutboxRedactResult>>(Error.Validation(
+            LineErrorCodes.McpOutboxRedactUnsupported,
+            "這個待發服務不支援抹除收件人。This outbox service does not support erasing a recipient."));
 }

@@ -34,6 +34,7 @@ public sealed class LineSendTools
     private readonly ILineMcpOutboxStore _outbox;
     private readonly IOptions<LineMcpOptions> _options;
     private readonly LineMcpClients? _clients;
+    private readonly ILineMcpOutboxService? _service;
 
     /// <summary>
     /// 建立工具組。
@@ -42,10 +43,21 @@ public sealed class LineSendTools
     /// <param name="messaging">Messaging API 用戶端。The Messaging API client.</param>
     /// <param name="outbox">待發佇列。The outbox.</param>
     /// <param name="options">MCP 設定。The MCP settings.</param>
+    /// <param name="service">
+    /// 待發項目服務;提案寫入與直送會在它的共享鎖內進行,讓 <see cref="ILineMcpOutboxService.RedactRecipientAsync"/> 等它們做完。
+    /// 為 <see langword="null"/>(或不是本套件的實作)時不取鎖。
+    /// The outbox service; proposal writes and direct sends run under its shared lock so that
+    /// <see cref="ILineMcpOutboxService.RedactRecipientAsync"/> waits for them. Without one (or with an
+    /// implementation that is not this package's) no lock is taken.
+    /// </param>
     /// <exception cref="ArgumentNullException">
-    /// 任一參數為 <see langword="null"/> 時擲出。Thrown when any argument is <see langword="null"/>.
+    /// 前三個參數之一為 <see langword="null"/> 時擲出。Thrown when any of the first three arguments is <see langword="null"/>.
     /// </exception>
-    public LineSendTools(ILineMessagingClient messaging, ILineMcpOutboxStore outbox, IOptions<LineMcpOptions> options)
+    public LineSendTools(
+        ILineMessagingClient messaging,
+        ILineMcpOutboxStore outbox,
+        IOptions<LineMcpOptions> options,
+        ILineMcpOutboxService? service = null)
     {
         ArgumentNullException.ThrowIfNull(messaging);
         ArgumentNullException.ThrowIfNull(outbox);
@@ -54,6 +66,7 @@ public sealed class LineSendTools
         _messaging = messaging;
         _outbox = outbox;
         _options = options;
+        _service = service;
     }
 
     /// <summary>
@@ -64,12 +77,17 @@ public sealed class LineSendTools
     /// <param name="clients">依 <see cref="LineMcpOptions.ChannelName"/> 取得用戶端的來源。Resolves the clients of the channel named by <see cref="LineMcpOptions.ChannelName"/>.</param>
     /// <param name="outbox">待發佇列。The outbox.</param>
     /// <param name="options">MCP 設定。The MCP settings.</param>
+    /// <param name="service">待發項目服務,見另一個建構函式。The outbox service; see the other constructor.</param>
     /// <exception cref="ArgumentNullException">
-    /// 任一參數為 <see langword="null"/> 時擲出。Thrown when any argument is <see langword="null"/>.
+    /// 前三個參數之一為 <see langword="null"/> 時擲出。Thrown when any of the first three arguments is <see langword="null"/>.
     /// </exception>
     [ActivatorUtilitiesConstructor]
-    public LineSendTools(LineMcpClients clients, ILineMcpOutboxStore outbox, IOptions<LineMcpOptions> options)
-        : this(clients?.Messaging!, outbox, options)
+    public LineSendTools(
+        LineMcpClients clients,
+        ILineMcpOutboxStore outbox,
+        IOptions<LineMcpOptions> options,
+        ILineMcpOutboxService? service = null)
+        : this(clients?.Messaging!, outbox, options, service)
     {
         _clients = clients;
     }
@@ -273,7 +291,12 @@ public sealed class LineSendTools
 
         if (options.SendMode == LineMcpSendMode.Review)
         {
-            var queued = await _outbox.AddAsync(item, cancellationToken).ConfigureAwait(false);
+            // 寫入待審在服務的共享鎖內進行:抹除(獨佔)會等它寫完,寫完的紀錄才會被抹除掃到。
+            // The write happens under the service's shared lock: an erasure (exclusive) waits for it, so the record,
+            // once written, is seen by the erasure.
+            var queued = await LineMcpOutboxService
+                .RunSharedIfSupportedAsync(_service, () => _outbox.AddAsync(item, cancellationToken), cancellationToken)
+                .ConfigureAwait(false);
 
             return LineMcpJson.Ok(new
             {
@@ -291,14 +314,28 @@ public sealed class LineSendTools
         // 說「已送出」的假紀錄,而稽核紀錄說謊比沒有稽核紀錄更糟。
         // Direct mode sends first and records afterwards. The other order — record as Sent, then send — leaves a
         // row claiming a message went out when it did not, and an audit trail that lies is worse than none.
-        var sent = await send(body).ConfigureAwait(false);
+        // 「送出 + 寫紀錄」整段在服務的共享鎖內:抹除會等它做完,所以送出之後、寫紀錄之前不會被抹除插進來,
+        // 也就不會留下一筆事後才出現、沒被抹除的紀錄。
+        // The send and the record together run under the service's shared lock: an erasure waits for the whole span,
+        // so it cannot slip in between the send and the record and leave behind a record that appears afterwards,
+        // unerased.
+        var (sent, recorded) = await LineMcpOutboxService
+            .RunSharedIfSupportedAsync(
+                _service,
+                async () =>
+                {
+                    var result = await send(body).ConfigureAwait(false);
 
-        item.DecidedAt = now;
-        item.SentAt = sent.IsSuccess ? now : null;
-        item.Status = sent.IsSuccess ? LineMcpOutboxStatus.Sent : LineMcpOutboxStatus.Failed;
-        item.Error = sent.IsSuccess ? null : sent.Error.Message;
+                    item.DecidedAt = now;
+                    item.SentAt = result.IsSuccess ? DateTimeOffset.UtcNow : null;
+                    item.Status = result.IsSuccess ? LineMcpOutboxStatus.Sent : LineMcpOutboxStatus.Failed;
+                    item.Error = result.IsSuccess ? null : result.Error.Message;
 
-        var recorded = await _outbox.AddAsync(item, cancellationToken).ConfigureAwait(false);
+                    var stored = await _outbox.AddAsync(item, cancellationToken).ConfigureAwait(false);
+                    return (result, stored);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
 
         return sent.IsFailure
             ? LineMcpJson.Error(sent.Error)

@@ -92,17 +92,29 @@ internal sealed partial class FakeLineMessagingClient : ILineMessagingClient
         CancellationToken cancellationToken = default) => throw NotArranged();
 
     /// <inheritdoc />
-    public Task<Result<IReadOnlyList<LineSentMessage>>> PushRawJsonAsync(
+    public async Task<Result<IReadOnlyList<LineSentMessage>>> PushRawJsonAsync(
         string to,
         string messagesJson,
         LinePushOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        Pushes.Add((to, messagesJson));
-        SentOptions.Add(options);
-        return Task.FromResult(SendFailure is null
+        lock (Pushes)
+        {
+            Pushes.Add((to, messagesJson));
+            SentOptions.Add(options);
+        }
+
+        if (PushGate is { } gate)
+        {
+            // 卡關時仍尊重取消權杖,與真實用戶端一致(取消的呼叫不該一直卡到閘門被放行)。
+            // The wait still honours the cancellation token, like a real client: a cancelled call must not hang until
+            // the gate is released.
+            await gate().WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return SendFailure is null
             ? Result.Success<IReadOnlyList<LineSentMessage>>([])
-            : Result.Failure<IReadOnlyList<LineSentMessage>>(SendFailure));
+            : Result.Failure<IReadOnlyList<LineSentMessage>>(SendFailure);
     }
 
     /// <inheritdoc />
@@ -112,8 +124,16 @@ internal sealed partial class FakeLineMessagingClient : ILineMessagingClient
         LinePushOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        Multicasts.Add((to, messages.Count));
-        SentOptions.Add(options);
+        // 並發的核准會同時呼叫,清單不是執行緒安全的;與 PushRawJsonAsync 共用同一把鎖,
+        // 因為兩邊都會寫 SentOptions。
+        // Concurrent approvals call this at the same time and the list is not thread-safe. It shares the lock of
+        // PushRawJsonAsync, since both write SentOptions.
+        lock (Pushes)
+        {
+            Multicasts.Add((to, messages.Count));
+            SentOptions.Add(options);
+        }
+
         return Task.FromResult(Sent());
     }
 

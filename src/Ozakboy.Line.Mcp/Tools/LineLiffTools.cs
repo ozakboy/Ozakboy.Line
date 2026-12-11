@@ -42,6 +42,7 @@ public sealed class LineLiffTools
     private readonly IOptions<LineMcpOptions> _options;
     private readonly ILineLiffClient? _liff;
     private readonly ILogger<LineLiffTools>? _logger;
+    private readonly ILineMcpOutboxService? _service;
 
     /// <summary>
     /// 建立工具組。
@@ -54,6 +55,11 @@ public sealed class LineLiffTools
     /// The LIFF client; <see langword="null"/> when the host did not call <c>AddLineLiff</c>.
     /// </param>
     /// <param name="logger">日誌記錄器,可為 <see langword="null"/>。The logger; may be <see langword="null"/>.</param>
+    /// <param name="service">
+    /// 待發項目服務;提案寫入與直送會在它的共享鎖內進行。為 <see langword="null"/>(或不是本套件的實作)時不取鎖。
+    /// The outbox service; proposal writes and direct executions run under its shared lock. Without one (or with an
+    /// implementation that is not this package's) no lock is taken.
+    /// </param>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="outbox"/> 或 <paramref name="options"/> 為 <see langword="null"/> 時擲出。
     /// Thrown when <paramref name="outbox"/> or <paramref name="options"/> is <see langword="null"/>.
@@ -62,7 +68,8 @@ public sealed class LineLiffTools
         ILineMcpOutboxStore outbox,
         IOptions<LineMcpOptions> options,
         ILineLiffClient? liff = null,
-        ILogger<LineLiffTools>? logger = null)
+        ILogger<LineLiffTools>? logger = null,
+        ILineMcpOutboxService? service = null)
     {
         ArgumentNullException.ThrowIfNull(outbox);
         ArgumentNullException.ThrowIfNull(options);
@@ -71,6 +78,7 @@ public sealed class LineLiffTools
         _options = options;
         _liff = liff;
         _logger = logger;
+        _service = service;
     }
 
     /// <summary>
@@ -82,6 +90,7 @@ public sealed class LineLiffTools
     /// <param name="outbox">待發佇列。The outbox.</param>
     /// <param name="options">MCP 設定。The MCP settings.</param>
     /// <param name="logger">日誌記錄器,可為 <see langword="null"/>。The logger; may be <see langword="null"/>.</param>
+    /// <param name="service">待發項目服務,見另一個建構函式。The outbox service; see the other constructor.</param>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="clients"/>、<paramref name="outbox"/> 或 <paramref name="options"/> 為 <see langword="null"/> 時擲出。
     /// Thrown when <paramref name="clients"/>, <paramref name="outbox"/> or <paramref name="options"/> is <see langword="null"/>.
@@ -91,8 +100,9 @@ public sealed class LineLiffTools
         LineMcpClients clients,
         ILineMcpOutboxStore outbox,
         IOptions<LineMcpOptions> options,
-        ILogger<LineLiffTools>? logger = null)
-        : this(outbox, options, RequireClients(clients).Liff, logger)
+        ILogger<LineLiffTools>? logger = null,
+        ILineMcpOutboxService? service = null)
+        : this(outbox, options, RequireClients(clients).Liff, logger, service)
     {
     }
 
@@ -262,7 +272,11 @@ public sealed class LineLiffTools
 
         if (options.SendMode == LineMcpSendMode.Review)
         {
-            var queued = await _outbox.AddAsync(item, cancellationToken).ConfigureAwait(false);
+            // 寫入待審在服務的共享鎖內進行,讓抹除等它寫完。
+            // The write happens under the service's shared lock, so an erasure waits for it.
+            var queued = await LineMcpOutboxService
+                .RunSharedIfSupportedAsync(_service, () => _outbox.AddAsync(item, cancellationToken), cancellationToken)
+                .ConfigureAwait(false);
 
             return LineMcpJson.Ok(new
             {
@@ -280,14 +294,25 @@ public sealed class LineLiffTools
         // 說「已完成」的假紀錄,而稽核紀錄說謊比沒有稽核紀錄更糟。
         // Direct mode executes first and records afterwards. The other order would leave a row claiming the
         // change happened when it did not, and an audit trail that lies is worse than none.
-        var (executed, liffId) = await execute().ConfigureAwait(false);
+        // 「執行 + 寫紀錄」整段在服務的共享鎖內(理由同送出類工具的直送)。
+        // The execution and the record together run under the service's shared lock (same reason as a direct send).
+        var ((executed, liffId), recorded) = await LineMcpOutboxService
+            .RunSharedIfSupportedAsync(
+                _service,
+                async () =>
+                {
+                    var outcome = await execute().ConfigureAwait(false);
 
-        item.DecidedAt = now;
-        item.SentAt = executed.IsSuccess ? now : null;
-        item.Status = executed.IsSuccess ? LineMcpOutboxStatus.Sent : LineMcpOutboxStatus.Failed;
-        item.Error = executed.IsSuccess ? null : executed.Error.Message;
+                    item.DecidedAt = now;
+                    item.SentAt = outcome.Result.IsSuccess ? DateTimeOffset.UtcNow : null;
+                    item.Status = outcome.Result.IsSuccess ? LineMcpOutboxStatus.Sent : LineMcpOutboxStatus.Failed;
+                    item.Error = outcome.Result.IsSuccess ? null : outcome.Result.Error.Message;
 
-        var recorded = await _outbox.AddAsync(item, cancellationToken).ConfigureAwait(false);
+                    var stored = await _outbox.AddAsync(item, cancellationToken).ConfigureAwait(false);
+                    return (outcome, stored);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
 
         if (executed.IsFailure)
         {

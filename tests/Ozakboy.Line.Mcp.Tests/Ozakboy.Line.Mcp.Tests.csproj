@@ -21,6 +21,14 @@
     <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" Version="18.1.0" />
     <PackageReference Include="Microsoft.Testing.Extensions.TrxReport" Version="2.0.2" />
     <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="10.0.2" />
+    <!--
+      Microsoft.Extensions.TimeProvider.Testing 提供 FakeTimeProvider:卡住的核准回收是以時間門檻判定的,
+      用假時鐘驗證邊界,不靠等待真實時間(與核心測試專案同版本、同理由)。
+      Microsoft.Extensions.TimeProvider.Testing supplies FakeTimeProvider: reclaiming a stuck approval is decided by
+      a time threshold, and the boundary is verified against a fake clock rather than by waiting (same version and
+      reason as the core test project).
+    -->
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.10.0" />
   </ItemGroup>
 
   <ItemGroup>

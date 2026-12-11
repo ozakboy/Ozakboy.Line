@@ -21,7 +21,7 @@ namespace Ozakboy.Line.Mcp.Outbox;
 /// since an audit trail that tidies itself is simply absent on the day it is wanted.
 /// </para>
 /// </remarks>
-public sealed class JsonFileLineMcpOutboxStore : ILineMcpOutboxStore, IDisposable
+public sealed class JsonFileLineMcpOutboxStore : ILineMcpOutboxAtomicStore, IDisposable
 {
     private readonly JsonFileStore<LineMcpOutboxItem> _store;
 
@@ -109,6 +109,19 @@ public sealed class JsonFileLineMcpOutboxStore : ILineMcpOutboxStore, IDisposabl
                 return (true, true);
             },
             cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public Task<TResult> UpdateManyAsync<TResult>(
+        Func<IList<LineMcpOutboxItem>, (TResult Result, bool Changed)> mutate,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(mutate);
+
+        // 整個讀、改、寫在 JsonFileStore 的同一把鎖內;Changed 為 false 不寫檔,mutate 擲例外也不寫檔。
+        // The whole read-modify-write sits inside JsonFileStore's single lock; nothing is written when Changed is
+        // false, nor when mutate throws.
+        return _store.UpdateAsync<TResult>(items => mutate(items), cancellationToken);
     }
 
     /// <inheritdoc />
