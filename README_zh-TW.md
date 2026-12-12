@@ -974,6 +974,54 @@ builder.Services.AddMcpServer()
 
 0.3.0 的四個新讀取工具(`line_get_webhook_info`、`line_test_webhook`、`line_get_delivery_stats`、`line_get_message_event_insight`)不改變任何東西,也不計每日額度。`line_get_delivery_stats` 收一個 `yyyy-MM-dd` 日期,一次回覆、推播、群發、廣播四種管道;統計尚未備妥的管道回報 `unready` 且數量為 null,不是 0。LIFF 工具需要 `ILineLiffClient`,宿主沒呼叫 `AddLineLiff` 時回 `line.not_configured`。**建立與刪除 LIFF 應用程式與 `line_replace_rich_menu` 一樣走待審佇列**:`Review` 模式下只把計畫排進佇列(待發種類 `LiffCreate` 與 `LiffDelete`),由人核准後 `ILineMcpOutboxService.ApproveAndSendAsync` 才呼叫 `ILineLiffClient` —— 刪除會讓所有指向它的連結失效,不能讓 AI 單獨決定。`Direct` 模式先執行再記錄,執行時寫一行日誌;未呼叫 `AddLineLiff` 時核准會把項目標為 `Failed`(`line.not_configured`)。`line_list_liff_apps` 仍是直接、唯讀的查詢。三個送出工具多了選填的 `customAggregationUnit`,提出時檢查、隨待發項目一起存,核准時才套用。
 
+### 判斷核准是否「確定沒送出」(0.6.2)
+
+`ApproveAndSendAsync` 即使 LINE 拒收訊息(項目標為 `Failed`)也回**成功**的 `Result`,所以光看 `Result` 無法決定推播額度要不要記帳。失敗的項目現在帶 `ErrorCode`(錯誤代碼原樣,例如 `line.api.error`)與 `HttpStatus`(LINE 回的狀態碼,沒收到回應為 null),`LineMcpOutboxFailure.IsDefinitelyNotSent` 把它們變成單一答案:**只有確定從未送出才回 `true`**。確定拒收是 HTTP 4xx 但排除 408 與 429,或發出請求前的本地失敗(`line.not_configured`、`line.validation.*`、`line.mcp.image_fetch_failed`);推播額度守門員的包裝用同一份規則。網路錯誤、逾時、408、429、5xx 與讀不懂的回應都是**結果不明**,一律記成已送。圖文選單替換是多步驟,LINE 回過任何狀態都算不明。0.6.2 之前寫下的失敗 `ErrorCode` 為 null,視為結果不明。
+
+送出擲例外(含取消)時,項目當場記成 `Failed`、`ErrorCode` 為 `line.mcp.outbox_send_interrupted`,然後重擲例外;結果不明,所以永遠不算「確定沒送出」。唯一仍代表「已送出」的 `Result` 失敗是帶 `LineMcpOutboxErrorDataKeys.SentButNotRecorded` 的 `line.mcp.outbox_not_found`(訊息送出時項目不見了)。
+
+```csharp
+// 網站的核准流程:預留額度、核准、結算預留。
+public async Task<Result<LineMcpOutboxItem>> ApprovePushAsync(
+    string outboxId, string recipientKey, CancellationToken cancellationToken)
+{
+    var reserved = await guard.TryReserveAsync(
+        LinePushReservationRequest.ForPush(recipientKey, "mcp-approval", tier: 2), cancellationToken);
+    if (reserved.IsFailure)
+    {
+        return Result.Failure<LineMcpOutboxItem>(reserved.Error!);
+    }
+
+    var decision = reserved.GetValueOrThrow();
+    if (!decision.IsAllowed)
+    {
+        return Result.Failure<LineMcpOutboxItem>(
+            Error.Conflict("app.quota_denied", $"額度不足:{decision.DenialReason}"));
+    }
+
+    var reservation = decision.Reservation!;
+
+    Result<LineMcpOutboxItem> result;
+    try
+    {
+        result = await outbox.ApproveAndSendAsync(outboxId, cancellationToken);
+    }
+    catch
+    {
+        // 擲例外或被取消:結果不明,記成已送,再重擲。
+        await guard.CommitAsync(reservation, succeeded: true, CancellationToken.None);
+        throw;
+    }
+
+    // 只有確定沒送出才釋放預留;其餘一律記成已送。
+    var counted = !LineMcpOutboxFailure.IsDefinitelyNotSent(result);
+    await guard.CommitAsync(reservation, counted, CancellationToken.None);
+    return result;
+}
+```
+
+`IsDefinitelyNotSent(Result<LineMcpOutboxItem>)`:成功時依回傳的項目判斷;失敗時,帶 `SentButNotRecorded` 為 `false`,`line.mcp.outbox_not_found`、`line.mcp.outbox_invalid_status` 與 `line.validation.*`(核准前就失敗)為 `true`,其餘為 `false`。`IsDefinitelyNotSent(LineMcpOutboxItem)`:待審、退回、取消為 `true`;已送出與核准中為 `false`;失敗依上述規則。
+
 ### 刪除會員時抹除待發佇列
 
 待發項目帶著 LINE userId(推播的 `to`、群發的 `userIds`),LINE 的錯誤訊息也可能重述它。宿主刪除會員時,在刪除的交易提交**之後**呼叫一次:
@@ -1169,6 +1217,7 @@ var counts = erased.GetValueOrThrow();   // LineMcpOutboxRedactResult
 | `ILineMcpOutboxStore` | 待發佇列的儲存體;內建記憶體與 JSON 檔兩種實作。 |
 | `ILineMcpOutboxAtomicStore` | 選用:`UpdateManyAsync` 在同一把鎖內讀出、修改、寫回全部項目。並發保證與抹除都需要它;兩個內建 store 都實作了。 |
 | `LineMcpOutboxRedaction` · `LineMcpOutboxErrors` | 字面值:`RedactedValue`(`"redacted"`)、`CanceledReason`(`"收件人資料已刪除 / Recipient data erased"`)與 `Interrupted`(`"送出中斷,結果不明 / Sending interrupted, outcome unknown"`)。 |
+| `LineMcpOutboxFailure` · `LineMcpOutboxErrorDataKeys` · `LineMcpOutboxItem.ErrorCode` / `HttpStatus` | 0.6.2:`IsDefinitelyNotSent(item)` / `IsDefinitelyNotSent(result)` 判斷核准是否確定沒送出(給推播額度結算用);失敗項目的錯誤代碼與 LINE 回的狀態碼;`SentButNotRecorded` 錯誤資料鍵。 |
 
 待發項目狀態:`PendingReview` → `Approved` / `Sent` / `Failed` / `Rejected` / `Canceled`。狀態只往前走,已送出的項目不會回到待審 —— 能回到待審的已送項目,意味著同一則訊息可能被核准兩次。
 
@@ -1190,7 +1239,7 @@ var counts = erased.GetValueOrThrow();   // LineMcpOutboxRedactResult
 
 ### 錯誤代碼
 
-`line.not_configured` · `line.validation.too_many_recipients` · `line.validation.too_many_messages` · `line.validation.invalid_json` · `line.validation.too_many_quick_reply_items` · `line.validation.invalid_template` · `line.validation.invalid_imagemap` · `line.validation.invalid_loading_seconds` · `line.validation.invalid_page_size` · `line.validation.too_many_audience_members` · `line.validation.missing_template_variables` · `line.validation.invalid_auto_reply_rule` · `line.validation.invalid_message` · `line.validation.invalid_action` · `line.validation.invalid_webhook_endpoint` · `line.validation.invalid_liff_app` · `line.validation.invalid_date_range` · `line.validation.invalid_aggregation_unit` · `line.validation.invalid_rich_menu_batch` · `line.validation.no_recipients` · `line.validation.invalid_flex` · `line.mcp.outbox_not_found` · `line.mcp.outbox_invalid_status` · `line.mcp.outbox_invalid_recipient` · `line.mcp.outbox_redact_unsupported` · `line.mcp.image_fetch_failed` · `line.api.error` · `line.api.invalid_response` · `line.id_token.invalid_format` · `line.id_token.unsupported_algorithm` · `line.id_token.invalid_signature` · `line.id_token.invalid_issuer` · `line.id_token.invalid_audience` · `line.id_token.expired` · `line.id_token.nonce_mismatch` · `line.webhook.invalid_signature` · `line.webhook.invalid_payload` · `line.webhook.no_reply_token` · `line.webhook.reply_token_used` · `line.webhook.not_postback` · `line.postback.expired` · `line.validation.postback_data_too_long` · `line.validation.invalid_liff_url` · `line.validation.share_target_picker` · `line.validation.invalid_postback_data` · `line.validation.invalid_push_quota_request` · `line.quota.ledger_unavailable` · `line.quota.reservation_not_found`
+`line.not_configured` · `line.validation.too_many_recipients` · `line.validation.too_many_messages` · `line.validation.invalid_json` · `line.validation.too_many_quick_reply_items` · `line.validation.invalid_template` · `line.validation.invalid_imagemap` · `line.validation.invalid_loading_seconds` · `line.validation.invalid_page_size` · `line.validation.too_many_audience_members` · `line.validation.missing_template_variables` · `line.validation.invalid_auto_reply_rule` · `line.validation.invalid_message` · `line.validation.invalid_action` · `line.validation.invalid_webhook_endpoint` · `line.validation.invalid_liff_app` · `line.validation.invalid_date_range` · `line.validation.invalid_aggregation_unit` · `line.validation.invalid_rich_menu_batch` · `line.validation.no_recipients` · `line.validation.invalid_flex` · `line.mcp.outbox_not_found` · `line.mcp.outbox_invalid_status` · `line.mcp.outbox_invalid_recipient` · `line.mcp.outbox_redact_unsupported` · `line.mcp.image_fetch_failed` · `line.mcp.outbox_send_interrupted` · `line.api.error` · `line.api.invalid_response` · `line.id_token.invalid_format` · `line.id_token.unsupported_algorithm` · `line.id_token.invalid_signature` · `line.id_token.invalid_issuer` · `line.id_token.invalid_audience` · `line.id_token.expired` · `line.id_token.nonce_mismatch` · `line.webhook.invalid_signature` · `line.webhook.invalid_payload` · `line.webhook.no_reply_token` · `line.webhook.reply_token_used` · `line.webhook.not_postback` · `line.postback.expired` · `line.validation.postback_data_too_long` · `line.validation.invalid_liff_url` · `line.validation.share_target_picker` · `line.validation.invalid_postback_data` · `line.validation.invalid_push_quota_request` · `line.quota.ledger_unavailable` · `line.quota.reservation_not_found`
 
 這些字串是公開契約,發佈後不再更動。
 

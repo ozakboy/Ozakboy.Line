@@ -11,7 +11,7 @@
 
     <PackageProjectUrl>https://github.com/ozakboy/Ozakboy.Line</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ozakboy/Ozakboy.Line</RepositoryUrl>
-    <PackageReleaseNotes>0.6.1: version alignment only. The LIFF sign-in endpoint, webhook endpoints and the Login authentication scheme and their contracts are unchanged. The 0.6.1 changes live in Ozakboy.Line.Mcp (outbox recipient erasure) and add two error codes to Ozakboy.Line. See https://github.com/ozakboy/Ozakboy.Line/blob/main/CHANGELOG.md</PackageReleaseNotes>
+    <PackageReleaseNotes>0.6.2: version alignment only. The LIFF sign-in endpoint, webhook endpoints and the Login authentication scheme and their contracts are unchanged. The 0.6.2 changes live in Ozakboy.Line.Mcp (outbox failure classification) and add one error code to Ozakboy.Line. See https://github.com/ozakboy/Ozakboy.Line/blob/main/CHANGELOG.md</PackageReleaseNotes>
 
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
 

@@ -11,7 +11,7 @@
 
     <PackageProjectUrl>https://github.com/ozakboy/Ozakboy.Line</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ozakboy/Ozakboy.Line</RepositoryUrl>
-    <PackageReleaseNotes>0.6.1: version alignment plus one new error code. New: LineErrorCodes.McpOutboxInvalidRecipient (line.mcp.outbox_invalid_recipient) and LineErrorCodes.McpOutboxRedactUnsupported (line.mcp.outbox_redact_unsupported), used by the MCP outbox's new recipient erasure in Ozakboy.Line.Mcp. Existing codes, categories and method signatures are unchanged. See https://github.com/ozakboy/Ozakboy.Line/blob/main/CHANGELOG.md</PackageReleaseNotes>
+    <PackageReleaseNotes>0.6.2: version alignment plus one new error code. New: LineErrorCodes.McpOutboxSendInterrupted (line.mcp.outbox_send_interrupted), written to the MCP outbox item's ErrorCode when a send threw or was interrupted and the outcome is unknown. The push quota guard's "known not sent" rule moved into one internal shared rule (behaviour unchanged). Existing codes, categories and method signatures are unchanged. See https://github.com/ozakboy/Ozakboy.Line/blob/main/CHANGELOG.md</PackageReleaseNotes>
 
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
 

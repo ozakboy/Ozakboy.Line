@@ -7,6 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-12
+
+Telling "LINE refused it" from "outcome unknown" after an MCP outbox approval, so a host can settle push quota
+correctly. Existing error codes, categories, method signatures and MCP tool names are unchanged; every new member is
+additive.
+
+核准 MCP 待發項目之後,區分「LINE 明確拒收」與「結果不明」,讓宿主能正確結算推播額度。既有的錯誤代碼、分類、方法簽章與
+MCP 工具名稱都沒有變;所有新成員都是新增的。
+
+### Added
+
+- **`Ozakboy.Line.Mcp` — `LineMcpOutboxItem.ErrorCode` and `HttpStatus`.** On a failed item, `ErrorCode` is the error's
+  code verbatim (for example `line.api.error`) and `HttpStatus` is the HTTP status LINE answered with (null when no
+  response was received). Both are null for sent, pending, rejected and cancelled items and for failures written by
+  older versions. Every place that writes `Failed` fills them: both approval flows, the direct-mode send and LIFF tools,
+  and the reclaimed stuck approvals. The existing `Error` text is unchanged. They are persisted as `errorCode` and
+  `httpStatus` (omitted when null); an older JSON file without the keys reads as null.
+  **`Ozakboy.Line.Mcp` — `LineMcpOutboxItem.ErrorCode` 與 `HttpStatus`。** 失敗的項目上,`ErrorCode` 是錯誤代碼原樣
+  (例如 `line.api.error`),`HttpStatus` 是 LINE 回應的 HTTP 狀態碼(沒收到回應為 null)。已送出、待審、退回、取消的項目與
+  舊版寫下的失敗都是 null。所有寫入 `Failed` 的地方都會填:兩條核准流程、直接模式的送出與 LIFF 工具、被回收的卡住核准。
+  既有的 `Error` 文字不變。JSON 鍵為 `errorCode` / `httpStatus`(null 不寫出);沒有這兩個鍵的舊檔讀入為 null。
+- **`Ozakboy.Line.Mcp` — `LineMcpOutboxFailure`.** `IsDefinitelyNotSent(LineMcpOutboxItem)` and
+  `IsDefinitelyNotSent(Result<LineMcpOutboxItem>)`, for a host to decide `CommitAsync(reservation, counted: ...)` after
+  `ApproveAndSendAsync`. Pending, rejected and cancelled items were never sent (`true`); sent and approved ones are not
+  (`false`); a failed item is judged by `ErrorCode` / `HttpStatus` with the same rule the push quota guard uses (HTTP
+  4xx other than 408 and 429, or a local failure with no status: `line.not_configured`, `line.validation.*`, plus
+  `line.mcp.image_fetch_failed`). A failed item with a null `ErrorCode` (old data) is `false`, and so is an
+  interrupted one. A rich menu replacement has several steps, so any status LINE answered with is `false`. For a
+  `Result`: a not-found carrying the `SentButNotRecorded` flag is `false`; not-found, invalid-status and
+  `line.validation.*` (it failed before approval) are `true`; anything else is `false`.
+  **`Ozakboy.Line.Mcp` — `LineMcpOutboxFailure`。** `IsDefinitelyNotSent(LineMcpOutboxItem)` 與
+  `IsDefinitelyNotSent(Result<LineMcpOutboxItem>)`,給宿主在 `ApproveAndSendAsync` 之後決定
+  `CommitAsync(reservation, counted: ...)`。待審、退回、取消從未送出(`true`);已送出與核准中不是(`false`);失敗的項目依
+  `ErrorCode` / `HttpStatus` 判斷,規則與推播額度守門員相同(HTTP 4xx 但排除 408 與 429,或沒有狀態碼的本地失敗:
+  `line.not_configured`、`line.validation.*`,另加 `line.mcp.image_fetch_failed`)。`ErrorCode` 為 null 的失敗(舊資料)與
+  中斷的項目都是 `false`。圖文選單替換是多步驟,LINE 回過任何狀態都是 `false`。對 `Result`:帶 `SentButNotRecorded`
+  旗標的找不到項目為 `false`;找不到項目、狀態不允許與 `line.validation.*`(核准前就失敗)為 `true`;其餘為 `false`。
+- **`Ozakboy.Line` — `LineErrorCodes.McpOutboxSendInterrupted` (`line.mcp.outbox_send_interrupted`).** Written to
+  `ErrorCode` when a send threw or was interrupted and the outcome is unknown. It never appears on a `Result` (the
+  exception is rethrown as is) and is never treated as definitely not sent.
+  **`Ozakboy.Line` — `LineErrorCodes.McpOutboxSendInterrupted`(`line.mcp.outbox_send_interrupted`)。** 送出途中擲例外或被
+  中斷、結果不明時寫進 `ErrorCode`。它不會出現在任何 `Result` 上(例外照原樣重擲),也永遠不算確定沒送出。
+- **`Ozakboy.Line.Mcp` — `LineMcpOutboxErrorDataKeys.SentButNotRecorded` (`"sentButNotRecorded"`).** The not-found error of
+  an item that was sent but could not be recorded at the end now carries it in `Error.Data` as `true` (read it with
+  `TryGetBoolean`). The code stays `line.mcp.outbox_not_found`.
+  **`Ozakboy.Line.Mcp` — `LineMcpOutboxErrorDataKeys.SentButNotRecorded`(`"sentButNotRecorded"`)。** 已送出、但收尾時找不到
+  項目而無法記錄的那個「找不到」錯誤,現在在 `Error.Data` 帶這個鍵(值 `true`,用 `TryGetBoolean` 讀)。代碼仍是
+  `line.mcp.outbox_not_found`。
+
+### Changed
+
+- **A send that throws is recorded on the spot.** `ApproveAndSendAsync` (both the atomic and the 0.6.0-style flow)
+  now, when the send throws (cancellation included), records the item as `Failed` with `Error` =
+  `LineMcpOutboxErrors.Interrupted` and `ErrorCode` = `line.mcp.outbox_send_interrupted` (using
+  `CancellationToken.None`, and only while the item is still `Approved` in the atomic flow), then rethrows the original
+  exception. If recording fails too, one Warning (item id only, never a userId) is logged and the original exception is
+  still the one rethrown. Previously the item waited at `Approved` until the 10-minute reclamation. The direct-mode
+  send and LIFF tools likewise write a `Failed` record before rethrowing, and a reclaimed stuck approval gets the same
+  `ErrorCode`.
+  **送出擲例外時當場記錄。** `ApproveAndSendAsync`(原子與 0.6.0 風格兩條流程)在送出擲例外(含取消)時,改為當場把項目記成
+  `Failed`(`Error` 為 `LineMcpOutboxErrors.Interrupted`、`ErrorCode` 為 `line.mcp.outbox_send_interrupted`;用
+  `CancellationToken.None`,原子流程且僅當仍為 `Approved`),再重擲原例外。記錄本身也失敗時只記一行 Warning(只含項目 id,
+  不含 userId),重擲的仍是原例外。原本項目會停在 `Approved` 等 10 分鐘後被回收。直接模式的送出與 LIFF 工具同樣先補寫一筆
+  `Failed` 紀錄再重擲;被回收的卡住核准也會填同一個 `ErrorCode`。
+- **The push quota guard shares one rule.** The "known not sent" decision (HTTP 4xx other than 408 and 429, or a local
+  failure) now lives in one internal rule used by both the guard's wrappers and `LineMcpOutboxFailure`; the guard's
+  behaviour is unchanged.
+  **推播額度守門員改用共用規則。** 「確定沒送出」的判斷(HTTP 4xx 但排除 408 與 429,或本地失敗)收進一份 internal 規則,
+  守門員的包裝與 `LineMcpOutboxFailure` 共用;守門員的行為不變。
+
+### Notes
+
+- Treat a failed item whose `ErrorCode` is null (written before 0.6.2) as "outcome unknown" and count it as sent. 0.6.2 之前
+  寫下、`ErrorCode` 為 null 的失敗項目請保守當成「結果不明」記成已送。
+- Erasure (`RedactRecipientAsync`) leaves `ErrorCode` and `HttpStatus` alone (they carry no userId) and still masks the
+  `Error` text. 抹除不動這兩欄(不含 userId),`Error` 文字照舊被遮蔽。
+
 ## [0.6.1] - 2026-12-11
 
 Erasing a deleted member from the MCP outbox, and a fix for concurrent approvals. Existing error codes, categories,

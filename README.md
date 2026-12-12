@@ -974,6 +974,54 @@ The rule and template tools **skip the review queue**, because they send nothing
 
 The four 0.3.0 reading tools (`line_get_webhook_info`, `line_test_webhook`, `line_get_delivery_stats`, `line_get_message_event_insight`) change nothing and do not count against the daily cap. `line_get_delivery_stats` takes one `yyyy-MM-dd` date and answers for reply, push, multicast and broadcast at once; a channel whose figures are not ready is reported as `unready` with a null count, not zero. The LIFF tools need `ILineLiffClient`, so they answer `line.not_configured` where the host has not called `AddLineLiff`. **Creating and deleting a LIFF app go through the review queue**, like `line_replace_rich_menu`: in `Review` mode they only queue the plan (outbox kinds `LiffCreate` and `LiffDelete`), a person approves it, and only then does `ILineMcpOutboxService.ApproveAndSendAsync` call `ILineLiffClient` — deleting an app breaks every link that points at it, which an AI must not decide alone. `Direct` mode executes first and records afterwards, an execution writes a log line, and approving one where `AddLineLiff` was never called marks the item `Failed` as `line.not_configured`. `line_list_liff_apps` stays a direct, read-only query. The three sending tools take an optional `customAggregationUnit`, checked when proposed and stored with the outbox item, so the unit is applied at approval time.
 
+### Telling whether an approval really sent (0.6.2)
+
+`ApproveAndSendAsync` answers with a **successful** `Result` even when LINE refused the message (the item is `Failed`), so the `Result` alone cannot tell a host whether to count push quota. A failed item now carries `ErrorCode` (the error code verbatim, such as `line.api.error`) and `HttpStatus` (what LINE answered, null when nothing was received), and `LineMcpOutboxFailure.IsDefinitelyNotSent` turns them into one answer: **`true` only when the message was definitely never sent**. A definite refusal is HTTP 4xx other than 408 and 429, or a local failure before any request (`line.not_configured`, `line.validation.*`, `line.mcp.image_fetch_failed`); the push quota guard's wrappers use the same rule. Network errors, timeouts, 408, 429, 5xx and an unreadable answer are **unknown**, so they count as sent. A rich menu replacement has several steps, so any status LINE answered with counts as unknown for it. Failures written before 0.6.2 have a null `ErrorCode` and are treated as unknown.
+
+If the send throws (cancellation included), the item is recorded on the spot as `Failed` with `ErrorCode` = `line.mcp.outbox_send_interrupted` and the exception is rethrown; the outcome is unknown, so that is never "definitely not sent". The one `Result` failure that still means "sent" is `line.mcp.outbox_not_found` carrying `LineMcpOutboxErrorDataKeys.SentButNotRecorded` (the item vanished while the message went out).
+
+```csharp
+// The website's approval flow: reserve quota, approve, then settle the reservation.
+public async Task<Result<LineMcpOutboxItem>> ApprovePushAsync(
+    string outboxId, string recipientKey, CancellationToken cancellationToken)
+{
+    var reserved = await guard.TryReserveAsync(
+        LinePushReservationRequest.ForPush(recipientKey, "mcp-approval", tier: 2), cancellationToken);
+    if (reserved.IsFailure)
+    {
+        return Result.Failure<LineMcpOutboxItem>(reserved.Error!);
+    }
+
+    var decision = reserved.GetValueOrThrow();
+    if (!decision.IsAllowed)
+    {
+        return Result.Failure<LineMcpOutboxItem>(
+            Error.Conflict("app.quota_denied", $"Quota denied: {decision.DenialReason}"));
+    }
+
+    var reservation = decision.Reservation!;
+
+    Result<LineMcpOutboxItem> result;
+    try
+    {
+        result = await outbox.ApproveAndSendAsync(outboxId, cancellationToken);
+    }
+    catch
+    {
+        // Threw or cancelled: the outcome is unknown, so count it as sent, then rethrow.
+        await guard.CommitAsync(reservation, succeeded: true, CancellationToken.None);
+        throw;
+    }
+
+    // Release only when the message was definitely not sent; everything else counts as sent.
+    var counted = !LineMcpOutboxFailure.IsDefinitelyNotSent(result);
+    await guard.CommitAsync(reservation, counted, CancellationToken.None);
+    return result;
+}
+```
+
+`IsDefinitelyNotSent(Result<LineMcpOutboxItem>)`: a success is judged by the returned item; a failure is `false` when it carries `SentButNotRecorded`, `true` for `line.mcp.outbox_not_found`, `line.mcp.outbox_invalid_status` and `line.validation.*` (it failed before approval), and `false` otherwise. `IsDefinitelyNotSent(LineMcpOutboxItem)`: pending, rejected and cancelled are `true`; sent and approved are `false`; failed follows the rule above.
+
 ### Erasing a deleted member from the outbox
 
 Outbox items carry LINE user IDs (a push's `to`, a multicast's `userIds`) and LINE's error messages can repeat them. When the host deletes a member, call this once, after the deletion has committed:
@@ -1170,6 +1218,7 @@ Registered with `AddLineLiff(options)` or `AddLineLiff(configuration)`, using th
 | `ILineMcpOutboxStore` | The outbox store, with in-memory and JSON-file implementations. |
 | `ILineMcpOutboxAtomicStore` | Optional: `UpdateManyAsync` reads, changes and writes every item inside one lock. Needed for concurrency guarantees and erasure; both built-in stores implement it. |
 | `LineMcpOutboxRedaction` · `LineMcpOutboxErrors` | The literals `RedactedValue` (`"redacted"`), `CanceledReason` (`"收件人資料已刪除 / Recipient data erased"`) and `Interrupted` (`"送出中斷,結果不明 / Sending interrupted, outcome unknown"`). |
+| `LineMcpOutboxFailure` · `LineMcpOutboxErrorDataKeys` · `LineMcpOutboxItem.ErrorCode` / `HttpStatus` | 0.6.2: `IsDefinitelyNotSent(item)` / `IsDefinitelyNotSent(result)` tell whether an approval was definitely not sent (for settling push quota); the failed item's error code and LINE's HTTP status; the `SentButNotRecorded` error data key. |
 
 Outbox statuses: `PendingReview` → `Approved` / `Sent` / `Failed` / `Rejected` / `Canceled`. They only move forward, and something already sent never returns to review — an item that could go back to review is one that could be approved twice.
 
@@ -1191,7 +1240,7 @@ Outbox statuses: `PendingReview` → `Approved` / `Sent` / `Failed` / `Rejected`
 
 ### Error codes
 
-`line.not_configured` · `line.validation.too_many_recipients` · `line.validation.too_many_messages` · `line.validation.invalid_json` · `line.validation.too_many_quick_reply_items` · `line.validation.invalid_template` · `line.validation.invalid_imagemap` · `line.validation.invalid_loading_seconds` · `line.validation.invalid_page_size` · `line.validation.too_many_audience_members` · `line.validation.missing_template_variables` · `line.validation.invalid_auto_reply_rule` · `line.validation.invalid_message` · `line.validation.invalid_action` · `line.validation.invalid_webhook_endpoint` · `line.validation.invalid_liff_app` · `line.validation.invalid_date_range` · `line.validation.invalid_aggregation_unit` · `line.validation.invalid_rich_menu_batch` · `line.validation.no_recipients` · `line.validation.invalid_flex` · `line.mcp.outbox_not_found` · `line.mcp.outbox_invalid_status` · `line.mcp.outbox_invalid_recipient` · `line.mcp.outbox_redact_unsupported` · `line.mcp.image_fetch_failed` · `line.api.error` · `line.api.invalid_response` · `line.id_token.invalid_format` · `line.id_token.unsupported_algorithm` · `line.id_token.invalid_signature` · `line.id_token.invalid_issuer` · `line.id_token.invalid_audience` · `line.id_token.expired` · `line.id_token.nonce_mismatch` · `line.webhook.invalid_signature` · `line.webhook.invalid_payload` · `line.webhook.no_reply_token` · `line.webhook.reply_token_used` · `line.webhook.not_postback` · `line.postback.expired` · `line.validation.postback_data_too_long` · `line.validation.invalid_liff_url` · `line.validation.share_target_picker` · `line.validation.invalid_postback_data` · `line.validation.invalid_push_quota_request` · `line.quota.ledger_unavailable` · `line.quota.reservation_not_found`
+`line.not_configured` · `line.validation.too_many_recipients` · `line.validation.too_many_messages` · `line.validation.invalid_json` · `line.validation.too_many_quick_reply_items` · `line.validation.invalid_template` · `line.validation.invalid_imagemap` · `line.validation.invalid_loading_seconds` · `line.validation.invalid_page_size` · `line.validation.too_many_audience_members` · `line.validation.missing_template_variables` · `line.validation.invalid_auto_reply_rule` · `line.validation.invalid_message` · `line.validation.invalid_action` · `line.validation.invalid_webhook_endpoint` · `line.validation.invalid_liff_app` · `line.validation.invalid_date_range` · `line.validation.invalid_aggregation_unit` · `line.validation.invalid_rich_menu_batch` · `line.validation.no_recipients` · `line.validation.invalid_flex` · `line.mcp.outbox_not_found` · `line.mcp.outbox_invalid_status` · `line.mcp.outbox_invalid_recipient` · `line.mcp.outbox_redact_unsupported` · `line.mcp.image_fetch_failed` · `line.mcp.outbox_send_interrupted` · `line.api.error` · `line.api.invalid_response` · `line.id_token.invalid_format` · `line.id_token.unsupported_algorithm` · `line.id_token.invalid_signature` · `line.id_token.invalid_issuer` · `line.id_token.invalid_audience` · `line.id_token.expired` · `line.id_token.nonce_mismatch` · `line.webhook.invalid_signature` · `line.webhook.invalid_payload` · `line.webhook.no_reply_token` · `line.webhook.reply_token_used` · `line.webhook.not_postback` · `line.postback.expired` · `line.validation.postback_data_too_long` · `line.validation.invalid_liff_url` · `line.validation.share_target_picker` · `line.validation.invalid_postback_data` · `line.validation.invalid_push_quota_request` · `line.quota.ledger_unavailable` · `line.quota.reservation_not_found`
 
 These are a public contract and do not change once published.
 
