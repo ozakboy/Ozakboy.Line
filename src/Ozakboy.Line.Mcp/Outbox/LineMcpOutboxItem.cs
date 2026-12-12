@@ -76,6 +76,26 @@ public sealed class LineMcpOutboxItem
     public string? Error { get; set; }
 
     /// <summary>
+    /// 失敗時的錯誤代碼(<c>Error.Code</c> 原樣,例如 <c>line.api.error</c>),0.6.2 起。
+    /// The error code of a failure (<c>Error.Code</c> verbatim, such as <c>line.api.error</c>), since 0.6.2.
+    /// </summary>
+    /// <remarks>
+    /// 只有 <see cref="LineMcpOutboxStatus.Failed"/> 的項目有值;成功、待審、退回、取消時為 <see langword="null"/>。
+    /// 舊版寫下的失敗項目也是 <see langword="null"/>,判斷時要保守當成「結果不明」(見 <see cref="LineMcpOutboxFailure"/>)。
+    /// Set only on <see cref="LineMcpOutboxStatus.Failed"/> items; <see langword="null"/> when sent, pending,
+    /// rejected or cancelled. A failure written by an older version is also <see langword="null"/> and must be
+    /// treated conservatively as "outcome unknown" (see <see cref="LineMcpOutboxFailure"/>).
+    /// </remarks>
+    public string? ErrorCode { get; set; }
+
+    /// <summary>
+    /// LINE 回應的 HTTP 狀態碼,0.6.2 起;沒有收到回應(網路錯誤、逾時、本地失敗、中斷)為 <see langword="null"/>。
+    /// The HTTP status LINE answered with, since 0.6.2; <see langword="null"/> when no response was received
+    /// (network error, timeout, local failure, interruption).
+    /// </summary>
+    public int? HttpStatus { get; set; }
+
+    /// <summary>
     /// 來源標記,預設 <c>mcp</c>。
     /// Where it came from; <c>mcp</c> by default.
     /// </summary>
@@ -104,6 +124,8 @@ public sealed class LineMcpOutboxItem
         DecidedAt = DecidedAt,
         SentAt = SentAt,
         Error = Error,
+        ErrorCode = ErrorCode,
+        HttpStatus = HttpStatus,
         Source = Source,
     };
 }

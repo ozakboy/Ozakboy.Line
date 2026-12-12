@@ -332,7 +332,21 @@ public sealed class LineMcpOutboxService : ILineMcpOutboxService
             }
 
             var snapshot = claimed.Outcome.GetValueOrThrow();
-            var sent = await SendAsync(snapshot, cancellationToken).ConfigureAwait(false);
+            Result sent;
+            try
+            {
+                sent = await SendAsync(snapshot, cancellationToken).ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // 這裡要接住任何例外(含取消)才能當場記錄,記完用 throw; 原樣重擲。
+            catch
+            {
+                // 送出擲例外(含取消):結果不明。當場記成 Failed(send_interrupted)再重擲,不讓項目停在 Approved 等回收。
+                // The send threw (cancellation included): the outcome is unknown. Record Failed (send_interrupted)
+                // on the spot and rethrow, rather than leaving the item at Approved waiting for reclamation.
+                await RecordInterruptedAsync(atomic, id).ConfigureAwait(false);
+                throw;
+            }
+#pragma warning restore CA1031
 
             // SentAt 是「送出完成的時間」,所以送完才取,不沿用佔用時的 now(那是 DecidedAt)。
             // SentAt is when the send finished, so it is read now rather than reusing the claim-time `now`, which is
@@ -361,7 +375,15 @@ public sealed class LineMcpOutboxService : ILineMcpOutboxService
 
                         item.Status = sent.IsSuccess ? LineMcpOutboxStatus.Sent : LineMcpOutboxStatus.Failed;
                         item.SentAt = sent.IsSuccess ? sentAt : null;
-                        item.Error = sent.IsSuccess ? null : sent.Error.Message;
+                        if (sent.IsSuccess)
+                        {
+                            LineMcpOutboxFailure.ClearFailure(item);
+                        }
+                        else
+                        {
+                            LineMcpOutboxFailure.ApplyFailure(item, sent.Error);
+                        }
+
                         return ((Result.Success(item.Clone()), null), true);
                     },
                     CancellationToken.None)
@@ -389,6 +411,60 @@ public sealed class LineMcpOutboxService : ILineMcpOutboxService
     }
 
     /// <summary>
+    /// 送出擲例外後,用 <see cref="CancellationToken.None"/> 以與正常收尾相同的條件(僅當仍為 Approved)記成 Failed。
+    /// 記錄本身失敗只記一行 Warning(只含項目 id),絕不吞掉呼叫端要重擲的原例外。
+    /// After a send threw, records Failed with <see cref="CancellationToken.None"/> under the same condition as the
+    /// normal ending (only while still Approved). A failure to record is logged as one Warning (item id only) and
+    /// never replaces the original exception the caller rethrows.
+    /// </summary>
+    private async Task RecordInterruptedAsync(ILineMcpOutboxAtomicStore atomic, string id)
+    {
+#pragma warning disable CA1031 // 記錄失敗不能蓋掉原例外。
+        try
+        {
+            await atomic
+                .UpdateManyAsync<bool>(
+                    items =>
+                    {
+                        var item = FindItem(items, id);
+                        if (item is null || item.Status != LineMcpOutboxStatus.Approved)
+                        {
+                            return (false, false);
+                        }
+
+                        item.Status = LineMcpOutboxStatus.Failed;
+                        item.SentAt = null;
+                        LineMcpOutboxFailure.ApplyInterrupted(item);
+                        return (true, true);
+                    },
+                    CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            if (_logger is not null)
+            {
+                LineMcpOutboxLog.InterruptedNotRecorded(_logger, id);
+            }
+        }
+#pragma warning restore CA1031
+    }
+
+    /// <summary>
+    /// 直送模式(送出工具)送出擲例外時,記一行 Warning 說明「中斷紀錄也沒寫成」(不含項目內容與 userId)。
+    /// When a direct-mode send throws and even the interruption record cannot be written, logs one Warning (no item
+    /// content, no userId).
+    /// </summary>
+    internal static void LogDirectRecordFailed(ILineMcpOutboxService? service, ILogger? fallback, LineMcpOutboxKind kind)
+    {
+        var logger = (service as LineMcpOutboxService)?._logger ?? fallback;
+        if (logger is not null)
+        {
+            LineMcpOutboxLog.DirectInterruptedNotRecorded(logger, kind.ToString());
+        }
+    }
+
+    /// <summary>
     /// 把「卡在核准中、不在本行程進行中、核准時間早於逾時門檻」的項目標為失敗,絕不回到待審(回到待審就可能重送)。
     /// 核准時間取 <see cref="LineMcpOutboxItem.DecidedAt"/>;Approved 卻沒有 DecidedAt(宿主自己寫入、或舊資料)時
     /// 改用 <see cref="LineMcpOutboxItem.CreatedAt"/>,否則這種項目永遠不會被回收。
@@ -412,7 +488,7 @@ public sealed class LineMcpOutboxService : ILineMcpOutboxService
                 && !_inFlight.ContainsKey(item.Id))
             {
                 item.Status = LineMcpOutboxStatus.Failed;
-                item.Error = LineMcpOutboxErrors.Interrupted;
+                LineMcpOutboxFailure.ApplyInterrupted(item);
                 reclaimed++;
             }
         }
@@ -466,7 +542,8 @@ public sealed class LineMcpOutboxService : ILineMcpOutboxService
     // recorded" and the caller does not take it for unsent.
     private static Error NotFoundAfterSend(string id) => Error.NotFound(
         LineErrorCodes.McpOutboxNotFound,
-        $"找不到待發項目 {id}(已送出但無法記錄)。There is no outbox item {id} (sent but could not be recorded).");
+        $"找不到待發項目 {id}(已送出但無法記錄)。There is no outbox item {id} (sent but could not be recorded).")
+        .WithData(LineMcpOutboxErrorDataKeys.SentButNotRecorded, true);
 
     private static Error InvalidStatus(string id, LineMcpOutboxStatus status) => Error.Conflict(
         LineErrorCodes.McpOutboxInvalidStatus,
@@ -487,12 +564,50 @@ public sealed class LineMcpOutboxService : ILineMcpOutboxService
         var item = found.GetValueOrThrow();
         var now = _clock.GetUtcNow();
 
-        var sent = await SendAsync(item, cancellationToken).ConfigureAwait(false);
+        Result sent;
+        try
+        {
+            sent = await SendAsync(item, cancellationToken).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // 接住任何例外(含取消)才能當場記錄,記完用 throw; 原樣重擲。
+        catch
+        {
+            // 送出擲例外:結果不明。沒有原子支援就沒有條件更新,沿用 0.6.0 風格的整筆寫回;
+            // 這條路徑從不寫 Approved,所以直接記成 Failed,記錄失敗只記 log。
+            // The send threw: the outcome is unknown. Without atomic support there is no conditional update, so the
+            // 0.6.0-style whole-item write is used; this path never writes Approved, so the item goes straight to
+            // Failed, and a failure to record is only logged.
+            try
+            {
+                item.DecidedAt = now;
+                item.SentAt = null;
+                item.Status = LineMcpOutboxStatus.Failed;
+                LineMcpOutboxFailure.ApplyInterrupted(item);
+                await _store.UpdateAsync(item, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                if (_logger is not null)
+                {
+                    LineMcpOutboxLog.InterruptedNotRecorded(_logger, id);
+                }
+            }
+
+            throw;
+        }
+#pragma warning restore CA1031
 
         item.DecidedAt = now;
         item.SentAt = sent.IsSuccess ? _clock.GetUtcNow() : null;
         item.Status = sent.IsSuccess ? LineMcpOutboxStatus.Sent : LineMcpOutboxStatus.Failed;
-        item.Error = sent.IsSuccess ? null : sent.Error.Message;
+        if (sent.IsSuccess)
+        {
+            LineMcpOutboxFailure.ClearFailure(item);
+        }
+        else
+        {
+            LineMcpOutboxFailure.ApplyFailure(item, sent.Error);
+        }
 
         await _store.UpdateAsync(item, cancellationToken).ConfigureAwait(false);
 

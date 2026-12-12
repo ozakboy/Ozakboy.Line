@@ -42,4 +42,16 @@ internal static partial class LineMcpOutboxLog
         Level = LogLevel.Warning,
         Message = "待發項目 {Id} 已送出,但收尾時無法照原樣記錄結果(目前狀態:{Status})。Outbox item {Id} was sent, but its outcome could not be recorded as intended at the end (current state: {Status}).")]
     internal static partial void SentButNotRecorded(ILogger logger, string id, string status);
+
+    [LoggerMessage(
+        EventId = 5116,
+        Level = LogLevel.Warning,
+        Message = "待發項目 {Id} 送出途中擲出例外,但無法記錄為「送出中斷」;原例外照常往外擲。Outbox item {Id} threw mid-send and could not be recorded as interrupted; the original exception propagates as usual.")]
+    internal static partial void InterruptedNotRecorded(ILogger logger, string id);
+
+    [LoggerMessage(
+        EventId = 5117,
+        Level = LogLevel.Warning,
+        Message = "直送模式({Kind})送出途中擲出例外,也無法寫入「送出中斷」紀錄;原例外照常往外擲。A direct-mode send ({Kind}) threw and the interrupted record could not be written either; the original exception propagates as usual.")]
+    internal static partial void DirectInterruptedNotRecorded(ILogger logger, string kind);
 }

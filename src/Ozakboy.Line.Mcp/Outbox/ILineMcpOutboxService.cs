@@ -38,6 +38,15 @@ public interface ILineMcpOutboxService
     /// A failed send marks the item <see cref="LineMcpOutboxStatus.Failed"/> with the reason recorded, <b>rather
     /// than leaving it pending</b>: pending, the next person to see it does not know it has already been tried,
     /// and pressing approve again may send it twice.
+    /// <para>
+    /// 送出途中擲例外(含取消)時,項目會先記成 <see cref="LineMcpOutboxStatus.Failed"/>(<c>ErrorCode</c> 為
+    /// <c>line.mcp.outbox_send_interrupted</c>,結果不明)再重擲原例外;失敗時以
+    /// <see cref="LineMcpOutboxFailure.IsDefinitelyNotSent(LineMcpOutboxItem)"/> 判斷是否確定沒送出。
+    /// If an exception (cancellation included) is thrown while sending, the item is first recorded as
+    /// <see cref="LineMcpOutboxStatus.Failed"/> (<c>ErrorCode</c> is <c>line.mcp.outbox_send_interrupted</c>, the
+    /// outcome unknown) and the original exception is then rethrown; on failure, use
+    /// <see cref="LineMcpOutboxFailure.IsDefinitelyNotSent(LineMcpOutboxItem)"/> to tell whether nothing was sent.
+    /// </para>
     /// </remarks>
     Task<Result<LineMcpOutboxItem>> ApproveAndSendAsync(string id, CancellationToken cancellationToken = default);
 

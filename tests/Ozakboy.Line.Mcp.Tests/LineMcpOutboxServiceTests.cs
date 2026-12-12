@@ -109,6 +109,10 @@ public sealed class LineMcpOutboxServiceTests
 
         Assert.AreEqual(LineMcpOutboxStatus.Failed, result.GetValueOrThrow().Status);
         Assert.AreEqual(0, fetcher.Requests.Count);
+        // 失敗分類:圖片位址不合法是「確定沒送出」,沒有 HTTP 狀態碼。
+        Assert.AreEqual(LineErrorCodes.McpImageFetchFailed, result.GetValueOrThrow().ErrorCode);
+        Assert.IsNull(result.GetValueOrThrow().HttpStatus);
+        Assert.IsTrue(LineMcpOutboxFailure.IsDefinitelyNotSent(result));
     }
 
     [TestMethod]

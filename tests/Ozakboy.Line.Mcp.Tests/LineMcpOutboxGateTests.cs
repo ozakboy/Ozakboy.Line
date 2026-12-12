@@ -98,9 +98,39 @@ public sealed class LineMcpOutboxGateTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
-    public async Task Approve_WhenTheSendThrows_ReleasesTheLock_ClearsInFlight_AndLeavesApproved(bool storeRerunsMutate)
+    public async Task Approve_WhenTheSendThrows_ReleasesTheLock_AndRecordsFailedInterrupted(bool storeRerunsMutate)
     {
         ILineMcpOutboxAtomicStore store = storeRerunsMutate ? new RerunningOutboxStore() : new InMemoryLineMcpOutboxStore();
+        var messaging = new FakeLineMessagingClient { PushGate = () => Task.FromException(new InvalidOperationException("boom")) };
+        var service = NewService(store, messaging, new FakeTimeProvider(Start));
+        var added = await store.AddAsync(NewItem(LineMcpOutboxKind.Push, PushPayload(OtherUserId)));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.ApproveAndSendAsync(added.Id));
+
+        // 0.6.2:送出擲例外時當場記成 Failed(不再停在 Approved 等回收)。
+        // 0.6.2: a send that throws is recorded as Failed on the spot (no longer left at Approved awaiting reclamation).
+        var recorded = (await store.GetAsync(added.Id))!;
+        Assert.AreEqual(LineMcpOutboxStatus.Failed, recorded.Status);
+        Assert.AreEqual(LineMcpOutboxErrors.Interrupted, recorded.Error);
+
+        // 共享鎖釋放了:獨佔的抹除能完成。
+        // The shared lock was released: the exclusive erasure completes.
+        var redact = await service.RedactRecipientAsync(UserId).WaitAsync(Patience);
+        Assert.IsTrue(redact.IsSuccess);
+
+        if (store is RerunningOutboxStore rerunning)
+        {
+            Assert.IsTrue(rerunning.MutateCalls >= 6, "這個 store 每次呼叫都跑兩遍 mutate(佔用、記錄中斷、抹除共三次呼叫),測試才有意義。");
+        }
+    }
+
+    [TestMethod]
+    public async Task Approve_WhenTheSendThrowsAndRecordingFails_ClearsInFlight_SoLaterApprovalReclaimsIt()
+    {
+        // 記錄也失敗時項目仍停在 Approved:進行中清單必須已移除,逾時之後才會被回收。
+        // When recording fails too the item stays Approved: the in-flight entry must be gone, or it would never be
+        // reclaimed after the timeout.
+        var store = new FaultyOutboxStore { FailUpdateManyFromCall = 2 };
         var clock = new FakeTimeProvider(Start);
         var messaging = new FakeLineMessagingClient { PushGate = () => Task.FromException(new InvalidOperationException("boom")) };
         var service = NewService(store, messaging, clock);
@@ -108,16 +138,9 @@ public sealed class LineMcpOutboxGateTests
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.ApproveAndSendAsync(added.Id));
 
-        Assert.AreEqual(LineMcpOutboxStatus.Approved, (await store.GetAsync(added.Id))!.Status, "送出擲例外時項目留在已核准,等逾時回收。");
+        Assert.AreEqual(LineMcpOutboxStatus.Approved, (await store.GetAsync(added.Id))!.Status);
 
-        // 共享鎖釋放了:獨佔的抹除能完成。
-        // The shared lock was released: the exclusive erasure completes.
-        var redact = await service.RedactRecipientAsync(UserId).WaitAsync(Patience);
-        Assert.IsTrue(redact.IsSuccess);
-
-        // 進行中清單移除了:逾時之後,另一筆核准順手回收它。清單裡還留著 id 的話,它會被當成「進行中」而永遠不被回收。
-        // The in-flight entry was removed: past the timeout another approval reclaims it on the way. With the id
-        // still listed it would count as "in flight" and never be reclaimed.
+        store.FailUpdateManyFromCall = 0;
         clock.Advance(TimeSpan.FromMinutes(11));
         var other = await store.AddAsync(NewItem(LineMcpOutboxKind.Broadcast, $$"""{"messages":{{Messages}}}"""));
         await service.ApproveAndSendAsync(other.Id);
@@ -125,10 +148,6 @@ public sealed class LineMcpOutboxGateTests
         var reclaimed = (await store.GetAsync(added.Id))!;
         Assert.AreEqual(LineMcpOutboxStatus.Failed, reclaimed.Status);
         Assert.AreEqual(LineMcpOutboxErrors.Interrupted, reclaimed.Error);
-        if (store is RerunningOutboxStore rerunning)
-        {
-            Assert.IsTrue(rerunning.MutateCalls >= 8, "這個 store 每次呼叫都跑兩遍 mutate(佔用、抹除、另一筆的佔用與收尾共四次呼叫),測試才有意義。");
-        }
     }
 
     private static (ILineMcpOutboxService Service, ILineMcpOutboxStore Store, FakeLineMessagingClient Messaging, PushGateHandle Gate) Create()

@@ -157,6 +157,19 @@ public static partial class LineErrorCodes
     public const string McpImageFetchFailed = "line.mcp.image_fetch_failed";
 
     /// <summary>
+    /// 待發項目送出途中擲出例外或被中斷,結果不明(0.6.2)。
+    /// Sending an outbox item threw or was interrupted midway, and the outcome is unknown (0.6.2).
+    /// </summary>
+    /// <remarks>
+    /// 這個代碼<b>不會出現在任何 <c>Result</c> 上</b>(例外會照原樣重擲),只寫在
+    /// <c>LineMcpOutboxItem.ErrorCode</c> 欄位,讓宿主分辨「LINE 明確拒收」與「結果不明」。永遠不算確定沒送出。
+    /// This code <b>never appears on a <c>Result</c></b> (the exception is rethrown as is); it is written only to
+    /// the <c>LineMcpOutboxItem.ErrorCode</c> field, so a host can tell "LINE refused it" from "outcome unknown".
+    /// It is never treated as definitely not sent.
+    /// </remarks>
+    public const string McpOutboxSendInterrupted = "line.mcp.outbox_send_interrupted";
+
+    /// <summary>
     /// LINE 回了非 2xx 的狀態碼。
     /// LINE answered with a non-2xx status code.
     /// </summary>

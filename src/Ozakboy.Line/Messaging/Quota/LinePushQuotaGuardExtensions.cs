@@ -1,5 +1,4 @@
 using Ozakboy.Core.Abstractions;
-using Ozakboy.Http;
 using Ozakboy.Line.Messaging.Messages;
 
 namespace Ozakboy.Line.Messaging.Quota;
@@ -34,9 +33,6 @@ namespace Ozakboy.Line.Messaging.Quota;
 /// </remarks>
 public static class LinePushQuotaGuardExtensions
 {
-    /// <summary>本地驗證失敗的錯誤代碼前綴。The error code prefix of local validation failures.</summary>
-    private const string LocalValidationPrefix = "line.validation.";
-
     /// <summary>
     /// 單人推播,送出前先經守門員預留額度。
     /// Pushes to one user, reserving quota through the guard first.
@@ -197,21 +193,7 @@ public static class LinePushQuotaGuardExtensions
     /// </summary>
     /// <param name="error">失敗內容。The failure.</param>
     /// <returns>確定沒送出為 <see langword="true"/>;結果不明(網路、逾時、408、429、5xx、回應格式錯誤等)為 <see langword="false"/>。<see langword="true"/> when known not sent; <see langword="false"/> when the outcome is unknown (network, timeout, 408, 429, 5xx, a malformed response and so on).</returns>
-    internal static bool IsKnownNotSent(Error error)
-    {
-        // 有狀態碼就以它為準:LINE 真的回了答案。
-        // A status code is decisive: LINE really answered.
-        if (error.TryGetInt64(HttpErrorDataKeys.StatusCode, out var status))
-        {
-            return status is >= 400 and < 500 and not 408 and not 429;
-        }
-
-        // 沒有狀態碼:只有本地就擋下的失敗(沒設定、送出前驗證)確定沒送;其餘(網路、逾時、回應異常)不明。
-        // No status code: only failures stopped locally (not configured, validation before sending) are known not
-        // sent; the rest (network, timeout, a bad response) are unknown.
-        return string.Equals(error.Code, LineErrorCodes.NotConfigured, StringComparison.Ordinal)
-            || error.Code.StartsWith(LocalValidationPrefix, StringComparison.Ordinal);
-    }
+    internal static bool IsKnownNotSent(Error error) => LineSendFailureRules.IsDefinitelyNotSent(error);
 
     private static async Task CommitQuietlyAsync(ILinePushQuotaGuard guard, LinePushReservation reservation)
     {

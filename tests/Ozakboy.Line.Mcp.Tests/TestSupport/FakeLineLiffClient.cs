@@ -44,9 +44,20 @@ internal sealed class FakeLineLiffClient : ILineLiffClient
     /// </summary>
     internal Error? Failure { get; set; }
 
+    /// <summary>
+    /// 不為 <see langword="null"/> 時,<see cref="AddAsync"/> 與 <see cref="DeleteAsync"/> 改為擲這個例外。
+    /// When not <see langword="null"/>, <see cref="AddAsync"/> and <see cref="DeleteAsync"/> throw it instead.
+    /// </summary>
+    internal Exception? ThrowOnCall { get; set; }
+
     /// <inheritdoc />
     public Task<Result<string>> AddAsync(LineLiffApp app, CancellationToken cancellationToken = default)
     {
+        if (ThrowOnCall is not null)
+        {
+            throw ThrowOnCall;
+        }
+
         Added.Add(app);
         return Task.FromResult(Failure is null ? Result.Success(AddedLiffId) : Result.Failure<string>(Failure));
     }
@@ -64,6 +75,11 @@ internal sealed class FakeLineLiffClient : ILineLiffClient
     /// <inheritdoc />
     public Task<Result> DeleteAsync(string liffId, CancellationToken cancellationToken = default)
     {
+        if (ThrowOnCall is not null)
+        {
+            throw ThrowOnCall;
+        }
+
         Deleted.Add(liffId);
         return Task.FromResult(Failure is null ? Result.Success() : Result.Failure(Failure));
     }

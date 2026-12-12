@@ -301,12 +301,45 @@ public sealed class LineLiffTools
                 _service,
                 async () =>
                 {
-                    var outcome = await execute().ConfigureAwait(false);
+                    (Ozakboy.Core.Abstractions.Result Result, string? LiffId) outcome;
+                    try
+                    {
+                        outcome = await execute().ConfigureAwait(false);
+                    }
+#pragma warning disable CA1031 // 接住任何例外(含取消)才能當場記錄,記完用 throw; 原樣重擲。
+                    catch
+                    {
+                        // 執行擲例外:結果不明。仍在共享鎖內補寫一筆 Failed(send_interrupted)再重擲;寫紀錄失敗只 log。
+                        // The execution threw: the outcome is unknown. Still under the shared lock, a Failed
+                        // (send_interrupted) record is written before rethrowing; a failure to write it is only logged.
+                        try
+                        {
+                            item.DecidedAt = now;
+                            item.SentAt = null;
+                            item.Status = LineMcpOutboxStatus.Failed;
+                            LineMcpOutboxFailure.ApplyInterrupted(item);
+                            await _outbox.AddAsync(item, CancellationToken.None).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            LineMcpOutboxService.LogDirectRecordFailed(_service, _logger, kind);
+                        }
+
+                        throw;
+                    }
+#pragma warning restore CA1031
 
                     item.DecidedAt = now;
                     item.SentAt = outcome.Result.IsSuccess ? DateTimeOffset.UtcNow : null;
                     item.Status = outcome.Result.IsSuccess ? LineMcpOutboxStatus.Sent : LineMcpOutboxStatus.Failed;
-                    item.Error = outcome.Result.IsSuccess ? null : outcome.Result.Error.Message;
+                    if (outcome.Result.IsSuccess)
+                    {
+                        LineMcpOutboxFailure.ClearFailure(item);
+                    }
+                    else
+                    {
+                        LineMcpOutboxFailure.ApplyFailure(item, outcome.Result.Error);
+                    }
 
                     var stored = await _outbox.AddAsync(item, cancellationToken).ConfigureAwait(false);
                     return (outcome, stored);

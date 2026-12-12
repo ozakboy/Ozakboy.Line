@@ -324,12 +324,45 @@ public sealed class LineSendTools
                 _service,
                 async () =>
                 {
-                    var result = await send(body).ConfigureAwait(false);
+                    Result result;
+                    try
+                    {
+                        result = await send(body).ConfigureAwait(false);
+                    }
+#pragma warning disable CA1031 // 接住任何例外(含取消)才能當場記錄,記完用 throw; 原樣重擲。
+                    catch
+                    {
+                        // 送出擲例外:結果不明。仍在共享鎖內補寫一筆 Failed(send_interrupted)再重擲;寫紀錄失敗只 log。
+                        // The send threw: the outcome is unknown. Still under the shared lock, a Failed
+                        // (send_interrupted) record is written before rethrowing; a failure to write it is only logged.
+                        try
+                        {
+                            item.DecidedAt = now;
+                            item.SentAt = null;
+                            item.Status = LineMcpOutboxStatus.Failed;
+                            LineMcpOutboxFailure.ApplyInterrupted(item);
+                            await _outbox.AddAsync(item, CancellationToken.None).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            LineMcpOutboxService.LogDirectRecordFailed(_service, null, kind);
+                        }
+
+                        throw;
+                    }
+#pragma warning restore CA1031
 
                     item.DecidedAt = now;
                     item.SentAt = result.IsSuccess ? DateTimeOffset.UtcNow : null;
                     item.Status = result.IsSuccess ? LineMcpOutboxStatus.Sent : LineMcpOutboxStatus.Failed;
-                    item.Error = result.IsSuccess ? null : result.Error.Message;
+                    if (result.IsSuccess)
+                    {
+                        LineMcpOutboxFailure.ClearFailure(item);
+                    }
+                    else
+                    {
+                        LineMcpOutboxFailure.ApplyFailure(item, result.Error);
+                    }
 
                     var stored = await _outbox.AddAsync(item, cancellationToken).ConfigureAwait(false);
                     return (result, stored);
