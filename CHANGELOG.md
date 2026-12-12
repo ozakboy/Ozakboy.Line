@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-13
+
+Documentation only. Two README examples did not compile as written or invited a wrong type. No code, error code,
+signature or MCP tool name changed.
+
+僅文件修正。README 有兩處範例照抄會編譯失敗,或容易讓人傳錯型別。程式碼、錯誤代碼、方法簽章與 MCP 工具名稱都沒有變。
+
+### Fixed
+
+- **README — the `AddLineLogin` example now lists its `using` directives.** The example calls `AddLineLogin` and uses
+  `LineBotPrompt`. Without `using Ozakboy.Line.AspNetCore;` and `using Ozakboy.Line.Login;`, it fails to compile. Both
+  the English and the Traditional Chinese README now include them.
+  **README — `AddLineLogin` 範例補上 `using`。** 範例呼叫 `AddLineLogin` 並使用 `LineBotPrompt`;缺少
+  `using Ozakboy.Line.AspNetCore;` 與 `using Ozakboy.Line.Login;` 會編譯失敗。中英兩份 README 都已補上。
+- **README — the `RetryKey` examples now say `jobId` is a `Guid`.** `LinePushOptions.RetryKey` is a `Guid?`. The three
+  examples (push, narrowcast and `MulticastManyAsync`) now state the type, so a reader does not pass a string.
+  **README — `RetryKey` 範例標明 `jobId` 為 `Guid`。** `LinePushOptions.RetryKey` 的型別是 `Guid?`;推播、
+  narrowcast 與 `MulticastManyAsync` 三處範例都註明型別,避免讀者傳入字串。
+
 ## [0.6.2] - 2026-12-12
 
 Telling "LINE refused it" from "outcome unknown" after an MCP outbox approval, so a host can settle push quota
@@ -1069,7 +1088,9 @@ and webhook endpoint on top.
   自己實作等於維護一份會隨協定改版而落後的實作 —— 落後的症狀是連接器連得上但工具清單是空的。
   核心與整合兩個套件不受影響。
 
-[Unreleased]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ozakboy/Ozakboy.Line/compare/v0.4.0...v0.5.0
