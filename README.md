@@ -51,6 +51,9 @@ It was extracted from a kindergarten review platform running in production at [y
 ### 1. Sign in with LINE (ASP.NET Core)
 
 ```csharp
+using Ozakboy.Line.AspNetCore;   // AddLineLogin on AuthenticationBuilder
+using Ozakboy.Line.Login;        // LineBotPrompt
+
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie()
     .AddLineLogin(options =>
@@ -122,7 +125,7 @@ await line.PushTextAsync(userId, "您追蹤的園所有新的裁罰紀錄");
 await line.PushAsync(userId, [
     new TextMessage("新紀錄") { QuoteToken = quoteToken },
     new StickerMessage("446", "1988"),
-], new LinePushOptions { RetryKey = jobId });   // same key for one logical push, so a retry cannot duplicate it
+], new LinePushOptions { RetryKey = jobId });   // jobId is a Guid; same key for one logical push, so a retry cannot duplicate it
 ```
 
 ```csharp
@@ -389,7 +392,7 @@ var requestId = await line.NarrowcastAsync(
             LineNarrowcastRecipient.Audience(audienceGroupId),
             LineNarrowcastRecipient.Not(LineNarrowcastRecipient.Redelivery(previousRequestId))),
         MaxRecipients = 1000,
-        RetryKey = jobId,
+        RetryKey = jobId,   // a Guid
     });
 
 var progress = await line.GetNarrowcastProgressAsync(requestId.GetValueOrThrow());
@@ -447,7 +450,7 @@ LINE finds the placeholder itself, so a surrogate pair or a CJK character before
 A push takes at most 5 messages and a multicast at most 500 recipients. `PushManyAsync` and `MulticastManyAsync` take any number of either and cut them into legal requests.
 
 ```csharp
-var sent = await line.MulticastManyAsync(allUserIds, messages, new LinePushOptions { RetryKey = jobId });
+var sent = await line.MulticastManyAsync(allUserIds, messages, new LinePushOptions { RetryKey = jobId });   // jobId is a Guid
 
 if (sent.TryGetValue(out var ok))
 {

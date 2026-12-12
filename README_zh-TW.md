@@ -51,6 +51,9 @@ dotnet add package Ozakboy.Line.Mcp
 ### 1. 用 LINE 登入(ASP.NET Core)
 
 ```csharp
+using Ozakboy.Line.AspNetCore;   // AuthenticationBuilder 上的 AddLineLogin
+using Ozakboy.Line.Login;        // LineBotPrompt
+
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie()
     .AddLineLogin(options =>
@@ -122,7 +125,7 @@ await line.PushTextAsync(userId, "您追蹤的園所有新的裁罰紀錄");
 await line.PushAsync(userId, [
     new TextMessage("新紀錄") { QuoteToken = quoteToken },
     new StickerMessage("446", "1988"),
-], new LinePushOptions { RetryKey = jobId });   // 同一次邏輯推播固定同一個鍵,重試才不會重複發送
+], new LinePushOptions { RetryKey = jobId });   // jobId 是 Guid;同一次邏輯推播固定同一個鍵,重試才不會重複發送
 ```
 
 ```csharp
@@ -389,7 +392,7 @@ var requestId = await line.NarrowcastAsync(
             LineNarrowcastRecipient.Audience(audienceGroupId),
             LineNarrowcastRecipient.Not(LineNarrowcastRecipient.Redelivery(previousRequestId))),
         MaxRecipients = 1000,
-        RetryKey = jobId,
+        RetryKey = jobId,   // Guid
     });
 
 var progress = await line.GetNarrowcastProgressAsync(requestId.GetValueOrThrow());
@@ -447,7 +450,7 @@ await line.PushAsync(userId, [
 推播一次最多 5 則訊息,群發一次最多 500 位收件人。`PushManyAsync` 與 `MulticastManyAsync` 收任意數量,替你切成合規的請求。
 
 ```csharp
-var sent = await line.MulticastManyAsync(allUserIds, messages, new LinePushOptions { RetryKey = jobId });
+var sent = await line.MulticastManyAsync(allUserIds, messages, new LinePushOptions { RetryKey = jobId });   // jobId 是 Guid
 
 if (sent.TryGetValue(out var ok))
 {
